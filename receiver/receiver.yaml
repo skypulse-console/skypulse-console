@@ -1,0 +1,735 @@
+# SkyPulse receiver: LilyGO T3 V1.6.1 (ESP32 + SX1276).
+# Picks up a Davis Vantage Pro2 / Vue directly, works out the day's figures,
+# uploads to the weather websites and broadcasts readings to displays.
+# Needs no Home Assistant and no other server.
+#
+# Owner setup (all from a phone):
+#   1. Power it up. It opens the Wi-Fi hotspot "SkyPulse Receiver Setup".
+#   2. Join it, choose the home Wi-Fi and enter its password.
+#   3. Open the address shown on the receiver's screen (or skypulse-receiver-xxxxxx.local)
+#      and fill in the settings: licence key, transmitter, timezone, rain
+#      collector, uploads.
+#
+# Build: one firmware per board version. Set board_mhz to match the LilyGO
+# board (868 for Europe/UK/India, 915 for Americas/Australia/NZ/Asia).
+
+substitutions:
+  board_mhz: "868"
+  version: "0.2.7"
+  # The SkyPulse website (install page, updates)
+  site: "https://SKYPULSE_SITE"
+  # Subscription (Polar). Organization ID: Polar dashboard > Settings >
+  # Identifiers. Empty = licence checks off. For testing with Polar's sandbox
+  # use polar_api: https://sandbox-api.polar.sh
+  polar_org_id: "96d771dc-d9b5-43db-9ad7-41fcd5b60372"
+  polar_api: "https://api.polar.sh"
+
+esphome:
+  name: skypulse-receiver
+  friendly_name: SkyPulse Console receiver
+  name_add_mac_suffix: true
+  project:
+    name: skypulse.receiver
+    version: ${version}
+  # Hand the saved settings to the station once everything has loaded
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (id(unit_temp).active_index().has_value()) id(station).set_unit(0, *id(unit_temp).active_index());
+          if (id(unit_wind).active_index().has_value()) id(station).set_unit(1, *id(unit_wind).active_index());
+          if (id(unit_rain).active_index().has_value()) id(station).set_unit(2, *id(unit_rain).active_index());
+          if (id(unit_press).active_index().has_value()) id(station).set_unit(3, *id(unit_press).active_index());
+          if (id(cal_rain).has_state()) id(station).set_rain_factor(1.0f + id(cal_rain).state / 100.0f);
+          id(station).set_past_rain(id(past_rain).state);
+          id(station).set_auto_update(id(auto_update).state);
+          // 0.2.7 renamed the location settings, which moves where they are
+          // saved: bring over a location saved under the old names
+          auto migrate = [](number::Number *n, uint32_t old_key) {
+            if (n->has_state() && n->state != 0) return;
+            auto p = global_preferences->make_preference<float>(
+                old_key);
+            float v;
+            if (p.load(&v) && !std::isnan(v) && v != 0) {
+              auto call = n->make_call();
+              call.set_value(v);
+              call.perform();
+            }
+          };
+          migrate(id(latitude), 0xb9ee6cceUL);  // old "Latitude" setting
+          migrate(id(longitude), 0xd2ab56f8UL);  // old "Longitude" setting
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+logger:
+  level: INFO
+
+wifi:
+  id: wifi_link
+  # No network saved yet (or it can't be reached): open the setup hotspot
+  ap:
+    ssid: "SkyPulse Console Receiver Setup"
+
+captive_portal:
+
+# Settings page at http://<address>/ (everything below with entity_category: config)
+web_server:
+  port: 80
+  version: 3
+  local: true
+  sorting_groups:
+    - id: grp_licence
+      name: "Subscription"
+      sorting_weight: 0
+    - id: grp_station
+      name: "Your station"
+      sorting_weight: 1
+    - id: grp_units
+      name: "Units"
+      sorting_weight: 2
+    - id: grp_cal
+      name: "Calibration"
+      sorting_weight: 3
+    - id: grp_past
+      name: "Rain before SkyPulse"
+      sorting_weight: 4
+    - id: grp_uploads
+      name: "Uploads"
+      sorting_weight: 5
+    - id: grp_now
+      name: "Readings"
+      sorting_weight: 6
+    - id: grp_status
+      name: "Receiver"
+      sorting_weight: 7
+    - id: grp_updates
+      name: "Updates"
+      sorting_weight: 8
+
+# Lets displays (and people) find the receiver by name on the network
+mdns:
+  services:
+    - service: "_wxconsole"
+      protocol: "_udp"
+      port: 45120
+
+ota:
+  - platform: esphome
+  - platform: http_request
+
+# Online updates from the SkyPulse website: checked daily and installed
+# automatically unless "Automatic updates" is switched off (the device
+# restarts in about a minute). Displays follow the same switch.
+update:
+  - platform: http_request
+    id: fw_update
+    name: Firmware update
+    web_server: {sorting_group_id: grp_updates, sorting_weight: 2}
+    source: ${site}/firmware/receiver-${board_mhz}/manifest.json
+    update_interval: 24h
+    on_update_available:
+      - if:
+          condition:
+            switch.is_on: auto_update
+          then:
+            - update.perform:
+                id: fw_update
+
+# HTTPS certificates for the uploads
+http_request:
+  verify_ssl: true
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: UTC0  # replaced at start-up by the Timezone setting
+
+spi:
+  clk_pin: GPIO5
+  mosi_pin: GPIO27
+  miso_pin: GPIO19
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  frequency: 400kHz
+
+davis_iss:
+  id: radio
+  cs_pin: GPIO18
+  reset_pin: GPIO23
+  dio0_pin: GPIO26
+  board_mhz: ${board_mhz}
+  region: auto
+
+sensor:
+  - platform: davis_iss
+    wind_speed:
+      id: ws
+      filters:
+        - lambda: |-
+            return x * (1.0f + (id(cal_wind).has_state() ? id(cal_wind).state : 0.0f) / 100.0f);
+      name: Wind speed
+      web_server: {sorting_group_id: grp_now, sorting_weight: 3}
+    wind_direction_degrees:
+      id: wd
+      filters:
+        - lambda: |-
+            float off = id(cal_dir).has_state() ? id(cal_dir).state : 0.0f;
+            return fmodf(x + off + 720.0f, 360.0f);
+      name: Wind direction
+      web_server: {sorting_group_id: grp_now, sorting_weight: 4}
+    wind_gust:
+      id: wg
+      filters:
+        - lambda: |-
+            return x * (1.0f + (id(cal_wind).has_state() ? id(cal_wind).state : 0.0f) / 100.0f);
+      name: Wind gust (10 min)
+      web_server: {sorting_group_id: grp_now, sorting_weight: 5}
+    temperature:
+      id: temp
+      filters:
+        # The adjustment is entered in the chosen temperature unit
+        - lambda: |-
+            float off = id(cal_temp).has_state() ? id(cal_temp).state : 0.0f;
+            return x + (id(station).unit(0) == 1 ? off / 1.8f : off);
+      name: Temperature
+      web_server: {sorting_group_id: grp_now, sorting_weight: 1}
+    humidity:
+      id: hum
+      filters:
+        - lambda: |-
+            float h = x + (id(cal_hum).has_state() ? id(cal_hum).state : 0.0f);
+            return h < 1 ? 1.0f : (h > 100 ? 100.0f : h);
+      name: Humidity
+      web_server: {sorting_group_id: grp_now, sorting_weight: 2}
+    rain_total:
+      id: rain_total
+      internal: true
+    rain_rate:
+      id: rain_rate
+      filters:
+        - lambda: |-
+            return x * (1.0f + (id(cal_rain).has_state() ? id(cal_rain).state : 0.0f) / 100.0f);
+      name: Rain rate
+      web_server: {sorting_group_id: grp_now, sorting_weight: 8}
+    solar_radiation:
+      id: solar
+      name: Solar radiation
+      web_server: {sorting_group_id: grp_now, sorting_weight: 12}
+    uv_index:
+      id: uv
+      name: UV index
+      web_server: {sorting_group_id: grp_now, sorting_weight: 13}
+    signal_strength:
+      id: rssi
+      name: Station signal
+      web_server: {sorting_group_id: grp_status, sorting_weight: 3}
+    reception_iss:
+      id: rx_main
+      name: Reception (main transmitter)
+      web_server: {sorting_group_id: grp_status, sorting_weight: 4}
+    reception_wind:
+      id: rx_wind
+      name: Reception (wind transmitter)
+      web_server: {sorting_group_id: grp_status, sorting_weight: 4.5}
+
+  # Optional barometer: a BME280 on the I2C pins (SDA 21, SCL 22, 3.3 V, GND).
+  # Without one, pressure is simply left out.
+  - platform: bme280_i2c
+    address: 0x76
+    update_interval: 60s
+    pressure:
+      id: station_pressure
+      internal: true
+
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+    web_server: {sorting_group_id: grp_status, sorting_weight: 9}
+
+wx_station:
+  id: station
+  time_id: sntp_time
+  davis_iss_id: radio
+  wind_speed: ws
+  wind_direction: wd
+  wind_gust: wg
+  temperature: temp
+  humidity: hum
+  rain_total: rain_total
+  rain_rate: rain_rate
+  solar_radiation: solar
+  uv_index: uv
+  pressure: station_pressure
+  altitude: altitude
+  latitude: latitude
+  longitude: longitude
+  reception: rx_main
+  reception_wind: rx_wind
+  timezone: timezone
+  licence: licence
+  wunderground_id: wu_id
+  wunderground_key: wu_key
+  weathercloud_id: wc_id
+  weathercloud_key: wc_key
+  pwsweather_id: pws_id
+  pwsweather_key: pws_key
+  dew_point:
+    name: Dew point
+    web_server: {sorting_group_id: grp_now, sorting_weight: 2.5}
+  wind_average:
+    name: Wind average (10 min)
+    web_server: {sorting_group_id: grp_now, sorting_weight: 6}
+  wind_direction_average:
+    name: Wind direction average (10 min)
+    web_server: {sorting_group_id: grp_now, sorting_weight: 7}
+  rain_today:
+    name: Rain today
+    web_server: {sorting_group_id: grp_now, sorting_weight: 9}
+  rain_last_hour:
+    name: Rain last hour
+    web_server: {sorting_group_id: grp_now, sorting_weight: 10}
+  sea_level_pressure:
+    name: Pressure
+    # Only with the optional BME280 (not sold any more); the display uses area pressure
+    internal: true
+  temperature_high:
+    name: High today
+    web_server: {sorting_group_id: grp_now, sorting_weight: 14}
+  temperature_low:
+    name: Low today
+    web_server: {sorting_group_id: grp_now, sorting_weight: 15}
+  gust_max:
+    name: Max gust today
+    web_server: {sorting_group_id: grp_now, sorting_weight: 16}
+  gust_max_time:
+    name: Max gust time
+    web_server: {sorting_group_id: grp_now, sorting_weight: 17}
+  upload_status:
+    name: Upload status
+    web_server: {sorting_group_id: grp_uploads, sorting_weight: 0}
+
+binary_sensor:
+  - platform: davis_iss
+    iss_battery_low:
+      name: Station battery low
+      web_server: {sorting_group_id: grp_status, sorting_weight: 5}
+    wind_battery_low:
+      name: Wind transmitter battery low
+      web_server: {sorting_group_id: grp_status, sorting_weight: 6}
+
+text_sensor:
+  # The setup page lists what it can hear, so owners can pick their own transmitter
+  # (neighbours may have Davis stations too)
+  - platform: template
+    id: heard
+    name: Transmitters heard
+    update_interval: 10s
+    lambda: return id(radio).heard_summary();
+    web_server: {sorting_group_id: grp_station, sorting_weight: 0}
+  - platform: template
+    name: Radio band
+    update_interval: 10s
+    lambda: |-
+      std::string s = id(radio).band_name();
+      if (id(radio).band_searching()) s += " (searching for your station's region...)";
+      return s;
+    web_server: {sorting_group_id: grp_status, sorting_weight: 1}
+  - platform: version
+    name: Firmware
+    hide_timestamp: true
+    web_server: {sorting_group_id: grp_status, sorting_weight: 10}
+  - platform: wifi_info
+    ip_address:
+      id: ip
+      name: IP address
+      web_server: {sorting_group_id: grp_status, sorting_weight: 8}
+
+select:
+  - platform: template
+    id: region
+    name: Region
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options:
+      - "Automatic"
+      - "USA, Canada"
+      - "Europe, UK"
+      - "Australia, Brazil"
+      - "New Zealand, Peru"
+      - "Japan"
+      - "India"
+      - "Russia"
+      - "Russia (2nd type)"
+      - "Taiwan"
+    initial_option: "Automatic"
+    on_value:
+      - lambda: id(radio).set_region((int) i - 1);
+    web_server: {sorting_group_id: grp_station, sorting_weight: 1}
+  - platform: template
+    id: main_id
+    name: Main transmitter ID
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Any", "1", "2", "3", "4", "5", "6", "7", "8"]
+    initial_option: "Any"
+    on_value:
+      - lambda: |-
+          id(radio).set_iss_id(i);
+          // "Same as main" wind follows the main transmitter
+          if (id(wind_id_sel).active_index().value_or(0) == 0) id(radio).set_wind_id(i);
+    web_server: {sorting_group_id: grp_station, sorting_weight: 2}
+  - platform: template
+    id: wind_id_sel
+    name: Wind transmitter ID
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Same as main", "1", "2", "3", "4", "5", "6", "7", "8"]
+    initial_option: "Same as main"
+    on_value:
+      - lambda: |-
+          id(radio).set_wind_id(i == 0 ? id(radio).iss_id() : i);
+    web_server: {sorting_group_id: grp_station, sorting_weight: 3}
+  - platform: template
+    id: rain_collector
+    name: Rain collector
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["0.2 mm (metric)", "0.01 inch (US)"]
+    initial_option: "0.2 mm (metric)"
+    on_value:
+      - lambda: |-
+          id(radio).set_rain_tip_mm(i == 1 ? 0.254f : 0.2f);
+    web_server: {sorting_group_id: grp_station, sorting_weight: 4}
+  # Units for the displays and this receiver's screen (uploads always use
+  # what each weather website expects)
+  - platform: template
+    id: unit_temp
+    name: Temperature
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["°C", "°F"]
+    initial_option: "°C"
+    on_value:
+      - lambda: id(station).set_unit(0, i);
+    web_server: {sorting_group_id: grp_units, sorting_weight: 1}
+  - platform: template
+    id: unit_wind
+    name: Wind speed
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["mph", "km/h", "m/s", "knots"]
+    initial_option: "mph"
+    on_value:
+      - lambda: id(station).set_unit(1, i);
+    web_server: {sorting_group_id: grp_units, sorting_weight: 2}
+  - platform: template
+    id: unit_rain
+    name: Rain
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["mm", "inches"]
+    initial_option: "mm"
+    on_value:
+      - lambda: id(station).set_unit(2, i);
+    web_server: {sorting_group_id: grp_units, sorting_weight: 3}
+  - platform: template
+    id: unit_press
+    name: Pressure
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["hPa (mbar)", "inHg"]
+    initial_option: "hPa (mbar)"
+    on_value:
+      - lambda: id(station).set_unit(3, i);
+    web_server: {sorting_group_id: grp_units, sorting_weight: 4}
+  - platform: template
+    id: timezone
+    name: Timezone
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    # Must match TIMEZONES in components/wx_station/wx_station.cpp
+    options:
+      - "UK, Ireland, Portugal"
+      - "Central Europe"
+      - "Eastern Europe"
+      - "US Eastern"
+      - "US Central"
+      - "US Mountain"
+      - "US Arizona"
+      - "US Pacific"
+      - "US Alaska"
+      - "US Hawaii"
+      - "Canada Atlantic"
+      - "Australia NSW, Vic, Tas, ACT"
+      - "Australia Queensland"
+      - "Australia South"
+      - "Australia Northern Territory"
+      - "Australia Western"
+      - "New Zealand"
+      - "South Africa"
+      - "India"
+      - "Japan"
+      - "UTC"
+    initial_option: "UK, Ireland, Portugal"
+    web_server: {sorting_group_id: grp_station, sorting_weight: 5}
+
+number:
+  - platform: template
+    id: altitude
+    name: Altitude (metres, for pressure)
+    entity_category: config
+    internal: true   # only used with the optional BME280
+    optimistic: true
+    restore_value: true
+    min_value: -100
+    max_value: 5000
+    step: 1
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_station, sorting_weight: 6}
+  # Location: lets displays work out sunrise, sunset and day / night skies.
+  # Two decimal places (about 1 km) is plenty.
+  - platform: template
+    id: latitude
+    name: Latitude (e.g. 51.50)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -90
+    max_value: 90
+    step: 0.01
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_station, sorting_weight: 7}
+  - platform: template
+    id: longitude
+    name: Longitude (e.g. -0.12)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -180
+    max_value: 180
+    step: 0.01
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_station, sorting_weight: 8}
+
+  # Calibration: nudge a reading to match a trusted instrument
+  - platform: template
+    id: cal_temp
+    name: Temperature adjustment (degrees, + or -)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -10
+    max_value: 10
+    step: 0.1
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 1}
+  - platform: template
+    id: cal_hum
+    name: Humidity adjustment (% points, + or -)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -20
+    max_value: 20
+    step: 1
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 2}
+  - platform: template
+    id: cal_wind
+    name: Wind speed adjustment (%, + or -)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -50
+    max_value: 50
+    step: 1
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 3}
+  - platform: template
+    id: cal_dir
+    name: Wind direction adjustment (degrees, + or -)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -180
+    max_value: 180
+    step: 1
+    initial_value: 0
+    mode: box
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 4}
+  - platform: template
+    id: cal_rain
+    name: Rain adjustment (%, + or -)
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: -50
+    max_value: 50
+    step: 1
+    initial_value: 0
+    mode: box
+    on_value:
+      - lambda: id(station).set_rain_factor(1.0f + x / 100.0f);
+    web_server: {sorting_group_id: grp_cal, sorting_weight: 5}
+
+# SkyPulse subscription. The website's licence.json switches enforcement on;
+# until then (the beta) everything works without a key.
+sp_licence:
+  id: licence
+  key: licence_key
+  organization_id: "${polar_org_id}"
+  api: "${polar_api}"
+  config_url: ${site}/licence.json
+  renew_url: ${site}/#pricing
+  status:
+    id: licence_status
+    name: Subscription status
+    entity_category: diagnostic
+    web_server: {sorting_group_id: grp_licence, sorting_weight: 2}
+
+# Upload accounts. Leave a pair empty to skip that website.
+text:
+  - {platform: template, id: licence_key, name: "Licence key (from your SkyPulse Console receipt)", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 100, mode: password,
+     web_server: {sorting_group_id: grp_licence, sorting_weight: 1}}
+  # Month totals from before SkyPulse, so "this month", "this year" and the
+  # 12-month chart are complete from day one
+  - platform: template
+    id: past_rain
+    name: "Month totals, e.g. Jan 72, Feb 55.5 (in your rain unit)"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    max_length: 200
+    mode: text
+    on_value:
+      - lambda: id(station).set_past_rain(x);
+    web_server: {sorting_group_id: grp_past, sorting_weight: 1}
+  - {platform: template, id: wu_id, name: "Weather Underground station ID", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 32, mode: text,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 1}}
+  - {platform: template, id: wu_key, name: "Weather Underground station key", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 64, mode: password,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 2}}
+  - {platform: template, id: wc_id, name: "Weathercloud ID", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 32, mode: text,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 3}}
+  - {platform: template, id: wc_key, name: "Weathercloud key", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 64, mode: password,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 4}}
+  - {platform: template, id: pws_id, name: "PWSWeather station ID", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 32, mode: text,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 7}}
+  - {platform: template, id: pws_key, name: "PWSWeather API key", entity_category: config,
+     optimistic: true, restore_value: true, max_length: 64, mode: password,
+     web_server: {sorting_group_id: grp_uploads, sorting_weight: 8}}
+
+switch:
+  - platform: template
+    id: auto_update
+    name: Automatic updates (receiver and displays)
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: id(station).set_auto_update(true);
+    on_turn_off:
+      - lambda: id(station).set_auto_update(false);
+    web_server: {sorting_group_id: grp_updates, sorting_weight: 1}
+
+button:
+  # Install the newest version now, on this receiver and every display
+  - platform: template
+    name: Install updates now (receiver and displays)
+    entity_category: config
+    on_press:
+      - lambda: id(station).request_update();
+      - component.update: fw_update
+      - delay: 20s
+      - update.perform:
+          id: fw_update
+    web_server: {sorting_group_id: grp_updates, sorting_weight: 3}
+  - platform: restart
+    name: Restart
+    web_server: {sorting_group_id: grp_status, sorting_weight: 20}
+  # Moving to a new receiver: press this on the old one first
+  - platform: template
+    name: Release licence (to use it on another receiver)
+    entity_category: config
+    web_server: {sorting_group_id: grp_licence, sorting_weight: 3}
+    on_press:
+      - lambda: id(licence).release();
+
+# The board's little screen: setup instructions, then live readings
+font:
+  - file: fonts/Roboto-Regular.ttf
+    id: f_small
+    size: 11
+  - file: fonts/Roboto-Medium.ttf
+    id: f_big
+    size: 20
+
+display:
+  - platform: ssd1306_i2c
+    model: SSD1306 128x64
+    address: 0x3C
+    update_interval: 2s
+    lambda: |-
+      if (!id(wifi_link).is_connected()) {
+        it.print(0, 0, id(f_small), "Setup: on your phone,");
+        it.print(0, 12, id(f_small), "join the Wi-Fi network");
+        it.print(8, 25, id(f_small), "SkyPulse Console");
+        it.print(8, 37, id(f_small), "Receiver Setup");
+        it.print(0, 51, id(f_small), "and choose your Wi-Fi.");
+        return;
+      }
+      if (id(licence).locked()) {
+        it.print(0, 0, id(f_small), "SkyPulse subscription");
+        it.print(0, 13, id(f_small), id(licence).lock_reason());
+        it.print(0, 30, id(f_small), "Settings page:");
+        it.printf(0, 43, id(f_small), "%s", id(ip).state.c_str());
+        return;
+      }
+      float w = id(ws).state, t = id(temp).state;
+      if (std::isnan(w) && std::isnan(t)) {
+        it.print(0, 0, id(f_small), id(radio).band_searching() ? "Searching for station" : "Listening...");
+        it.printf(0, 14, id(f_small), "Band %s", id(radio).band_name());
+      } else {
+        if (!std::isnan(t)) it.printf(0, 0, id(f_big), "%.1f°", id(station).show_temp(t));
+        if (!std::isnan(w)) it.printf(127, 0, id(f_big), TextAlign::TOP_RIGHT, "%.0f %s", id(station).show_wind(w), id(station).wind_unit());
+        // Short lines that fit the 128-pixel screen
+        float d = id(wd).state, g = id(wg).state;
+        if (!std::isnan(d))
+          it.printf(0, 26, id(f_small), std::isnan(g) ? "From %.0f°" : "From %.0f°  gust %.0f %s", d,
+                    id(station).show_wind(g), id(station).wind_unit());
+        float rx = id(rx_main).state, db = id(rssi).state;
+        if (!std::isnan(rx) || !std::isnan(db))
+          it.printf(0, 39, id(f_small), "Signal %s  %s", std::isnan(rx) ? "--" : str_sprintf("%.0f%%", rx).c_str(),
+                    std::isnan(db) ? "" : str_sprintf("%.0f dBm", db).c_str());
+      }
+      it.printf(0, 52, id(f_small), "%s", id(ip).state.c_str());

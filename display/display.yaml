@@ -1,0 +1,2643 @@
+# =============================================================================
+#  SkyPulse display - Guition JC1060P470 (ESP32-P4 + C6, 7" 1024x600)
+#
+#  Shows the SkyPulse receiver's readings over a live sky. Needs no
+#  Home Assistant: it listens for the receiver's broadcast on the same Wi-Fi.
+#  The skies (static pictures) are downloaded from the product website.
+#
+#  Owner setup: power it up, join the "SkyPulse Display Setup" hotspot from a
+#  phone and choose the home Wi-Fi. That's all.
+# =============================================================================
+substitutions:
+  version: "0.2.7"
+  # The SkyPulse website (install page, updates, sky pictures)
+  site: "https://SKYPULSE_SITE"
+  skies_url: "${site}/skies"
+  # MET Norway's terms: the app's name plus a contact (website or e-mail).
+  met_user_agent: "SkyPulse/${version} +${site}"
+
+  c_text: "0xF8FAFC"
+  c_soft: "0xDCE3EC"
+  c_dim: "0xA9B4C4"
+  c_accent: "0xFBBF24"
+  c_rain: "0x7DD3FC"
+
+esphome:
+  name: skypulse-display
+  friendly_name: SkyPulse Console display
+  name_add_mac_suffix: true
+  project:
+    name: skypulse.display
+    version: ${version}
+  includes:
+    - units.h
+    - weather_chart.h
+  # Nothing on the console scrolls: stop LVGL drawing scrollbars where text
+  # sits a pixel or two past its box
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          std::function<void(lv_obj_t *)> fix = [&](lv_obj_t *o) {
+            lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+            for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++)
+              fix(lv_obj_get_child(o, i));
+          };
+          fix(lv_screen_active());
+
+esp32:
+  variant: esp32p4
+  flash_size: 16MB
+  cpu_frequency: 360MHZ
+  engineering_sample: false
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+      execute_from_psram: true
+    sdkconfig_options:
+      CONFIG_ESP_MAIN_TASK_STACK_SIZE: "8192"
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "60"
+      CONFIG_ESP_HOSTED_USE_MEMPOOL: "n"
+      CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM: "y"
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+esp_ldo:
+  - channel: 3
+    voltage: 2.5V
+
+# Wi-Fi comes from the ESP32-C6 co-processor over SDIO
+esp32_hosted:
+  variant: esp32c6
+  reset_pin: GPIO54
+  active_high: true
+  cmd_pin: GPIO19
+  clk_pin: GPIO18
+  d0_pin: GPIO14
+  d1_pin: GPIO15
+  d2_pin: GPIO16
+  d3_pin: GPIO17
+  sdio_frequency: 10MHz   # 20MHz puts streaks on this panel
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+
+ota:
+  - platform: esphome
+  - platform: http_request
+
+# Online updates from the SkyPulse website: checked daily, installed
+# automatically (the device restarts in about a minute)
+update:
+  - platform: http_request
+    id: fw_update
+    name: Firmware
+    source: ${site}/firmware/display/manifest.json
+    update_interval: 24h
+    on_update_available:
+      # Follows "Automatic updates" on the receiver's settings page (on if
+      # the receiver doesn't say)
+      - if:
+          condition:
+            lambda: 'float a = id(feed).value("auto_update"); return std::isnan(a) || a > 0.5f;'
+          then:
+            - update.perform:
+                id: fw_update
+
+wifi:
+  power_save_mode: none
+  # First boot: join the "SkyPulse Display Setup" hotspot and choose your Wi-Fi.
+  ap:
+    ssid: "SkyPulse Console Display Setup"
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+wx_feed:
+  id: feed
+  forecast_user_agent: "${met_user_agent}"
+
+time:
+  - platform: sntp
+    id: ha_time
+    timezone: UTC0  # replaced by the receiver's timezone
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: update_clock
+    on_time_sync:
+      - script.execute: update_clock
+
+# ---------------------------------------------------------------------------
+# Backlight
+# ---------------------------------------------------------------------------
+output:
+  - platform: ledc
+    pin: GPIO23
+    id: backlight_pwm
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    name: Backlight
+    id: backlight
+    output: backlight_pwm
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 1s
+
+# ---------------------------------------------------------------------------
+# Display: JD9165 panel (2026 "V2" panel, used with rev 3.x silicon)
+# ---------------------------------------------------------------------------
+display:
+  - platform: mipi_dsi
+    id: panel
+    model: CUSTOM
+    color_order: RGB
+    reset_pin: GPIO0
+    setup_priority: 850   # initialise before the backlight turns on
+    update_interval: never
+    auto_clear_enabled: false
+    dimensions:
+      width: 1024
+      height: 600
+    pixel_mode: 16bit
+    color_depth: 16
+    lanes: 2
+    lane_bit_rate: 750Mbps
+    pclk_frequency: 52MHz
+    hsync_pulse_width: 24
+    hsync_back_porch: 136
+    hsync_front_porch: 160
+    vsync_pulse_width: 2
+    vsync_back_porch: 21
+    vsync_front_porch: 12
+    init_sequence:
+      - delay 120ms   # needed for a clean warm reboot
+      - [0x30, 0x00]
+      - [0xF7, 0x49, 0x61, 0x02, 0x00]
+      - [0x30, 0x01]
+      - [0x04, 0x0C]
+      - [0x05, 0x08]
+      - [0x0B, 0x11]
+      - [0x20, 0x04]
+      - [0x1F, 0x05]
+      - [0x23, 0x38]
+      - [0x28, 0x18]
+      - [0x29, 0x29]
+      - [0x2A, 0x01]
+      - [0x2B, 0x29]
+      - [0x2C, 0x01]
+      - [0x30, 0x02]
+      - [0x00, 0x05]
+      - [0x01, 0x22]
+      - [0x02, 0x08]
+      - [0x03, 0x12]
+      - [0x04, 0x16]
+      - [0x05, 0x64]
+      - [0x06, 0x00]
+      - [0x07, 0x00]
+      - [0x08, 0x78]
+      - [0x09, 0x00]
+      - [0x0A, 0x04]
+      - [0x0B, 0x16, 0x17, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x07, 0x07, 0x09]
+      - [0x0C, 0x09, 0x1E, 0x1E, 0x1C, 0x1C, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D]
+      - [0x0D, 0x0A, 0x05, 0x0B, 0x0D, 0x0D, 0x0D, 0x11, 0x10, 0x06, 0x06, 0x08]
+      - [0x0E, 0x08, 0x1F, 0x1F, 0x1D, 0x1D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D]
+      - [0x0F, 0x0A, 0x05, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1D, 0x1D, 0x1F]
+      - [0x10, 0x1F, 0x08, 0x08, 0x06, 0x06, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D]
+      - [0x11, 0x16, 0x17, 0x0D, 0x0B, 0x0D, 0x0D, 0x11, 0x10, 0x1C, 0x1C, 0x1E]
+      - [0x12, 0x1E, 0x09, 0x09, 0x07, 0x07, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D, 0x0D]
+      - [0x13, 0x00, 0x00, 0x00, 0x00]
+      - [0x14, 0x00, 0x00, 0x41, 0x41]
+      - [0x15, 0x00, 0x00, 0x00, 0x00]
+      - [0x17, 0x00]
+      - [0x18, 0x85]
+      - [0x19, 0x06, 0x09]
+      - [0x1A, 0x05, 0x08]
+      - [0x1B, 0x0A, 0x04]
+      - [0x26, 0x00]
+      - [0x27, 0x00]
+      - [0x30, 0x06]
+      - [0x12, 0x3F, 0x25, 0x27, 0x35, 0x1D, 0x1B, 0x1B, 0x1A, 0x18, 0x0A, 0x2A, 0x21, 0x19, 0x30]
+      - [0x13, 0x3F, 0x26, 0x27, 0x35, 0x1E, 0x1C, 0x1C, 0x1A, 0x18, 0x0B, 0x2A, 0x21, 0x19, 0x30]
+      - [0x30, 0x0A]
+      - [0x02, 0x4F]
+      - [0x0B, 0x40]
+      - [0x30, 0x0D]
+      - [0x0D, 0x04]
+      - [0x10, 0x05]
+      - [0x11, 0x0C]
+      - [0x12, 0x05]
+      - [0x13, 0x0C]
+      - [0x30, 0x00]
+      - [0x11]
+      - delay 120ms
+
+# Touch (GT911): tap a reading to open its history chart
+i2c:
+  - id: touch_bus
+    sda: GPIO7
+    scl: GPIO8
+    frequency: 400kHz
+    sda_pullup_enabled: false
+    scl_pullup_enabled: false
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    display: panel
+    i2c_id: touch_bus
+    reset_pin: GPIO22
+    interrupt_pin: GPIO21
+
+# ---------------------------------------------------------------------------
+# Live sky, downloaded from the product website when the weather or time of day
+# changes. Decoded on the panel and kept in PSRAM.
+# ---------------------------------------------------------------------------
+http_request:
+  timeout: 20s
+
+image:
+  - platform: online_image
+    id: sky_online
+    url: "${skies_url}/clear_day.jpg"
+    format: JPEG
+    type: RGB565
+    resize: 1024x600
+    update_interval: never
+    on_download_finished:
+      - lvgl.image.update:
+          id: sky_image
+          src: sky_online
+      - lvgl.widget.show: sky_image
+      # The glass is baked into the sky: hide the stand-in panels
+      - lvgl.widget.hide: [fallback_disc, fallback_strip]
+      - lambda: |-
+          id(sky_shown) = id(sky_loading);
+          id(sky_loading) = -1;
+      - script.execute: render_weather
+    on_error:
+      - lambda: |-
+          id(sky_shown) = -1;
+          id(sky_loading) = -1;
+
+globals:
+  - id: sky_shown
+    type: int
+    initial_value: "-1"
+  - id: sky_loading
+    type: int
+    initial_value: "-1"
+  # When each transmitter's reception dropped to zero (0 = receiving)
+  - id: iss_bad_since
+    type: uint32_t
+    initial_value: "0"
+  - id: wind_bad_since
+    type: uint32_t
+    initial_value: "0"
+  - id: thunder_on
+    type: bool
+    initial_value: "false"
+  - id: chart_kind
+    type: int
+    initial_value: "0"
+
+# ---------------------------------------------------------------------------
+# Data from the receiver
+# ---------------------------------------------------------------------------
+sensor:
+  # "Install updates now" pressed on the receiver's settings page
+  - platform: wx_feed
+    id: s_update_req
+    key: update_req
+    internal: true
+    on_value:
+      - lambda: |-
+          static float last = NAN;
+          bool pressed = !std::isnan(last) && !std::isnan(x) && x != last;
+          if (!std::isnan(x)) last = x;
+          if (pressed) id(install_update_now).execute();
+  - platform: wx_feed
+    id: s_locked
+    key: locked
+    on_value:
+      - script.execute: update_lock
+  - platform: wx_feed
+    id: s_wind
+    key: wind
+    on_value:
+      - lambda: lv_label_set_text(id(l_speed), units::wind_str(x).c_str());
+  - platform: wx_feed
+    id: s_avg
+    key: wind_avg1
+    on_value:
+      - script.execute: update_feels
+  # 10-minute mean: shown in the gauge
+  - platform: wx_feed
+    id: s_avg10
+    key: wind_avg
+    on_value:
+      - lambda: |-
+          lv_label_set_text(id(l_avg10), ("10-MIN AVG  " + units::wind_str(x)).c_str());
+  - platform: wx_feed
+    id: s_dir
+    key: dir
+    on_value:
+      - lambda: |-
+          static const char *const pts[] = {"N","NNE","NE","ENE","E","ESE","SE","SSE",
+                                            "S","SSW","SW","WSW","W","WNW","NW","NNW"};
+          int i = ((int) lroundf(x / 22.5f)) % 16;
+          lv_label_set_text(id(l_dir), str_sprintf("%s  %.0f°", pts[i], x).c_str());
+
+          // Compass 0° (north, top) is LVGL 270°
+          auto lv = [](float deg) { return (int) (((int) lroundf(deg) + 270) % 360 + 360) % 360; };
+          lv_arc_set_bg_angles(id(dir_ptr), lv(x - 5), lv(x + 5));
+          lv_obj_remove_flag(id(dir_ptr), LV_OBJ_FLAG_HIDDEN);
+
+          // Shaded band: the range the wind has come from over ~2 minutes
+          static float hist[48];
+          static int n = 0, head = 0;
+          hist[head] = x;
+          head = (head + 1) % 48;
+          if (n < 48) n++;
+          float a[48];
+          for (int k = 0; k < n; k++) a[k] = hist[k];
+          std::sort(a, a + n);
+          float gap = 360 - a[n - 1] + a[0];
+          int gi = n - 1;  // largest gap ends at a[(gi + 1) % n]
+          for (int k = 0; k + 1 < n; k++) {
+            if (a[k + 1] - a[k] > gap) { gap = a[k + 1] - a[k]; gi = k; }
+          }
+          float from = a[(gi + 1) % n], to = a[gi];
+          lv_arc_set_bg_angles(id(dir_band), lv(from - 6), lv(to + 6));
+          lv_obj_remove_flag(id(dir_band), LV_OBJ_FLAG_HIDDEN);
+  - platform: wx_feed
+    id: s_gust
+    key: gust
+    on_value:
+      # The wind wording (Beaufort name) follows the 10-minute gust: closer to
+      # how it feels outside than the average.
+      - lambda: |-
+          lv_label_set_text(id(v_gust), units::wind_str(x).c_str());
+          static const float lim[] = {1, 4, 8, 13, 19, 25, 32, 39, 47, 55, 64, 73};
+          static const char *const name[] = {"Calm", "Light air", "Light breeze", "Gentle breeze",
+            "Moderate breeze", "Fresh breeze", "Strong breeze", "Near gale", "Gale",
+            "Strong gale", "Storm", "Violent storm", "Hurricane"};
+          int b = 0;
+          while (b < 12 && x >= lim[b]) b++;
+          lv_label_set_text(id(l_beaufort), name[b]);
+
+  - platform: wx_feed
+    id: s_wmax
+    key: gust_max
+    on_value:
+      - lambda: |-
+          // Ignore impossible values
+          lv_label_set_text(id(v_wmax), (x >= 0 && x < 250) ? units::wind_str(x).c_str() : "--");
+  - platform: wx_feed
+    id: s_temp
+    key: temp
+    on_value:
+      - lambda: |-
+          lv_label_set_text(id(l_temp), units::temp_str(x).c_str());
+          // Keep the pressure / UV column clear of a wide temperature
+          lv_obj_update_layout(id(l_temp));
+          lv_obj_set_x(id(hero_side), std::max(420, (int) lv_obj_get_x(id(l_temp)) + (int) lv_obj_get_width(id(l_temp)) + 14));
+      - script.execute: update_feels
+  - platform: wx_feed
+    id: s_hum
+    key: hum
+    on_value:
+      - script.execute: update_feels
+  - platform: wx_feed
+    id: s_high
+    key: temp_high
+    on_value:
+      - script.execute: update_feels
+  - platform: wx_feed
+    id: s_low
+    key: temp_low
+    on_value:
+      - script.execute: update_feels
+  - platform: wx_feed
+    id: s_rate
+    key: rain_rate
+    on_value:
+      - lambda: lv_label_set_text(id(v_rate), units::rain_str(x).c_str());
+      - script.execute: render_weather
+      - script.execute: update_alerts
+  - platform: wx_feed
+    id: s_rday
+    key: rain_day
+    on_value:
+      - lambda: lv_label_set_text(id(v_rday), units::rain_str(x).c_str());
+  - platform: wx_feed
+    id: s_rmonth
+    key: rain_month
+    on_value:
+      - lambda: lv_label_set_text(id(v_rmonth), units::rain_str(x).c_str());
+  - platform: wx_feed
+    id: s_ryear
+    key: rain_year
+    on_value:
+      - lambda: lv_label_set_text(id(v_ryear), units::rain_total_str(x).c_str());
+  - platform: wx_feed
+    id: s_ratemax
+    key: rate_max
+    on_value:
+      - lambda: |-
+          lv_label_set_text(id(l_ratemax), (x >= 0 && x < 1000) ? ("Max " + units::rain_str(x) + " today").c_str() : "");
+  - platform: wx_feed
+    id: s_lastrain
+    key: last_rain
+    on_value:
+      - script.execute: update_last_rain
+  - platform: wx_feed
+    id: sun_elevation
+    key: sun_elevation
+    on_value:
+      - script.execute: render_weather
+  # Barometer (WeatherLink) and its 3-hour change
+  - platform: wx_feed
+    id: s_press
+    key: pressure
+    on_value:
+      - script.execute: update_pressure
+  - platform: wx_feed
+    id: s_pchg
+    key: pressure_change
+    on_value:
+      - script.execute: update_pressure
+  # 0 = the receiver's barometer, 1 = MET Norway's modelled pressure for the area
+  - platform: wx_feed
+    id: s_psrc
+    key: pressure_source
+    on_value:
+      - script.execute: update_pressure
+  # UV and sunshine estimated from the solar panels
+  - platform: wx_feed
+    id: s_uv
+    key: uv
+    on_value:
+      - script.execute: update_uv
+  - platform: wx_feed
+    id: s_solar
+    key: solar
+    on_value:
+      - script.execute: update_uv
+  # Reception over the last minute, per transmitter: 0 or unavailable means
+  # nothing is arriving (the readings would otherwise just sit unchanged)
+  - platform: wx_feed
+    id: s_rx_iss
+    key: rx
+  - platform: wx_feed
+    id: s_rx_wind
+    key: rx_wind
+
+text_sensor:
+  - platform: wx_feed
+    id: s_wmax_at
+    key: gust_max_at
+    on_value:
+      - lambda: |-
+          lv_label_set_text(id(l_wmax_at), x.size() == 5 ? x.c_str() : "");
+  - platform: wx_feed
+    id: t_fc_condition
+    key: condition
+    on_value:
+      - script.execute: derive_condition
+  - platform: template
+    id: weather_condition
+    update_interval: never
+    on_value:
+      - script.execute: render_weather
+  - platform: wx_feed
+    id: t_forecast
+    key: forecast
+    on_value:
+      - script.execute: update_forecast
+  - platform: wx_feed
+    id: t_rain_alert
+    key: rain_alert
+    on_value:
+      - script.execute: update_alerts
+  - platform: template
+    id: t_warnings
+    update_interval: never
+    on_value:
+      - script.execute: update_alerts
+  # Subscription lock, sent by the receiver
+  # Units picked on the receiver's settings page
+  - platform: wx_feed
+    id: t_units
+    key: units
+    on_value:
+      - lambda: |-
+          if (!units::set(x)) return;
+          lv_label_set_text(id(u_speed_cap), units::wind_caption());
+          for (lv_obj_t *o : {id(u_gust), id(u_wmax)}) lv_label_set_text(o, units::wind_unit());
+          lv_label_set_text(id(u_rate), units::rate_unit());
+          for (lv_obj_t *o : {id(u_rday), id(u_rmonth), id(u_ryear)}) lv_label_set_text(o, units::rain_unit());
+          lv_label_set_text(id(u_press), units::press_unit());
+      - script.execute: update_feels
+      - script.execute: update_pressure
+      - script.execute: update_forecast
+  - platform: wx_feed
+    id: t_lock_reason
+    key: lock_reason
+    on_value:
+      - script.execute: update_lock
+  - platform: wx_feed
+    id: t_lock_setup
+    key: setup
+    on_value:
+      - script.execute: update_lock
+  - platform: wx_feed
+    id: t_lock_renew
+    key: renew
+    on_value:
+      - script.execute: update_lock
+  - platform: wx_feed
+    id: t_sun_times
+    key: sun_times
+    on_value:
+      - lambda: |-
+          const std::string &s = x;
+          size_t bar = s.find('|');
+          if (bar == std::string::npos) return;
+          lv_label_set_text(id(l_sunrise), s.substr(0, bar).c_str());
+          lv_label_set_text(id(l_sunset), s.substr(bar + 1).c_str());
+
+interval:
+  # What the sky is doing, from the station itself
+  - interval: 60s
+    then:
+      - script.execute: derive_condition
+  # Connection / stale-data status
+  - interval: 5s
+    then:
+      - script.execute: update_status
+      - script.execute: update_setup
+  - interval: 30s
+    then:
+      - script.execute: update_last_rain
+  # Re-check the sky now and then (also retries a failed download)
+  - interval: 5min
+    then:
+      - script.execute: render_weather
+
+# ---------------------------------------------------------------------------
+# Logic
+# ---------------------------------------------------------------------------
+script:
+  - id: install_update_now
+    mode: single
+    then:
+      - component.update: fw_update
+      - delay: 20s
+      - update.perform:
+          id: fw_update
+  # Full-screen help until the display is on Wi-Fi and hearing the receiver
+  - id: update_setup
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          static uint32_t wifi_bad_since = 0, rx_bad_since = 0;
+          bool wifi_ok = wifi::global_wifi_component->is_connected();
+          bool rx_ok = id(feed).connected();
+          if (wifi_ok) wifi_bad_since = 0; else if (!wifi_bad_since) wifi_bad_since = now ? now : 1;
+          if (rx_ok || !wifi_ok) rx_bad_since = 0; else if (!rx_bad_since) rx_bad_since = now ? now : 1;
+          if (!wifi_ok && now - wifi_bad_since > 15000) {
+            lv_label_set_text(id(setup_icon), "\U000F05A9");
+            lv_label_set_text(id(setup_title), "Set up your SkyPulse Console display");
+            lv_label_set_text(id(setup_text), "On your phone, join the Wi-Fi network");
+            lv_label_set_text(id(setup_name), "SkyPulse Console Display Setup");
+            lv_label_set_text(id(setup_more), "and choose your home Wi-Fi. Use the same Wi-Fi as your SkyPulse Console receiver.");
+            lv_obj_remove_flag(id(setup_screen), LV_OBJ_FLAG_HIDDEN);
+          } else if (wifi_ok && rx_bad_since && now - rx_bad_since > 90000) {
+            lv_label_set_text(id(setup_icon), "\U000F0318");
+            lv_label_set_text(id(setup_title), "Looking for your SkyPulse Console receiver");
+            lv_label_set_text(id(setup_text), "The display is on Wi-Fi but can't hear the receiver yet.\nCheck that the receiver is plugged in and joined to the same Wi-Fi network.\nIts little screen shows its network address once it's connected.");
+            lv_label_set_text(id(setup_name), "");
+            lv_label_set_text(id(setup_more), "");
+            lv_obj_remove_flag(id(setup_screen), LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_obj_add_flag(id(setup_screen), LV_OBJ_FLAG_HIDDEN);
+          }
+
+  # Full-screen "subscription needed" message while the receiver is locked
+  - id: update_lock
+    then:
+      - lambda: |-
+          bool locked = !std::isnan(id(s_locked).state) && id(s_locked).state > 0.5f;
+          if (!locked) {
+            lv_obj_add_flag(id(lock_screen), LV_OBJ_FLAG_HIDDEN);
+            return;
+          }
+          const std::string &why = id(t_lock_reason).state;
+          lv_label_set_text(id(lock_reason), why.empty() ? "Subscription needed" : why.c_str());
+          const std::string &url = id(t_lock_setup).state;
+          std::string how = "On a phone or computer on this Wi-Fi, open the receiver's settings page";
+          how += url.empty() ? " (its address is on the receiver's little screen)" : ":\n" + url;
+          how += "\nand enter the licence key from your SkyPulse Console receipt.";
+          lv_label_set_text(id(lock_how), how.c_str());
+          const std::string &renew = id(t_lock_renew).state;
+          lv_label_set_text(id(lock_renew), renew.empty() ? "" : ("Subscribe or renew: " + renew).c_str());
+          lv_obj_remove_flag(id(lock_screen), LV_OBJ_FLAG_HIDDEN);
+
+  # Condition: MET Norway's forecast for this hour, corrected by what the
+  # station actually measures:
+  #  - sleet when the gauge is tipping at 1 °C or below
+  #  - fog: saturated air and next to no wind
+  #  - with a solar sensor and the sun up, measured sunshine beats the forecast
+  #    for sunny / partly cloudy / cloudy
+  #  - no forecast (offline) and nothing measured: unknown (neutral sky, no wording)
+  # Rain itself always comes from the rain gauge (render_weather).
+  - id: derive_condition
+    then:
+      - lambda: |-
+          float hum = id(s_hum).state, wind = id(s_avg10).state, temp = id(s_temp).state;
+          float rate = id(s_rate).state, solar = id(s_solar).state, elev = id(sun_elevation).state;
+          std::string fc = id(feed).text("condition");
+          std::string c = fc.empty() ? "unknown" : fc;
+          const bool sky_only = fc.empty() || fc == "sunny" || fc == "partlycloudy" || fc == "cloudy";
+          if (!std::isnan(rate) && rate > 0 && !std::isnan(temp) && temp <= 1.0f) c = "snowy-rainy";
+          else if (!std::isnan(hum) && hum >= 97 && (std::isnan(wind) || wind < 3)) c = "fog";
+          else if (sky_only && !std::isnan(solar) && !std::isnan(elev) && elev > 10) {
+            float s = sinf(elev * (float) M_PI / 180.0f);
+            float clear = 1098.0f * s * expf(-0.057f / s);
+            float ratio = solar / clear;
+            c = ratio > 0.75f ? "sunny" : (ratio > 0.4f ? "partlycloudy" : "cloudy");
+          }
+          if (id(weather_condition).state != c) id(weather_condition).publish_state(c);
+
+  - id: update_clock
+    then:
+      - lambda: |-
+          auto now = id(ha_time).now();
+          if (!now.is_valid()) return;
+          static const char *const days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+          static const char *const months[] = {"January", "February", "March", "April", "May", "June", "July",
+                                               "August", "September", "October", "November", "December"};
+          char buf[48];
+          snprintf(buf, sizeof(buf), "%02d:%02d", now.hour, now.minute);
+          lv_label_set_text(id(l_time), buf);
+          snprintf(buf, sizeof(buf), "%s %d %s", days[(now.day_of_week + 6) % 7], now.day_of_month, months[now.month - 1]);
+          lv_label_set_text(id(l_date), buf);
+
+          // Moon phase from the mean synodic month, counted from the new
+          // moon of 6 Jan 2000 18:14 UTC (good to within about a day)
+          double age = fmod(((double) now.timestamp - 947182440.0) / 86400.0, 29.530588853);
+          int ph = (int) floor(age / 29.530588853 * 8.0 + 0.5) % 8;
+          static const char *const moon_names[] = {"New moon", "Waxing crescent", "First quarter", "Waxing gibbous",
+                                                   "Full moon", "Waning gibbous", "Last quarter", "Waning crescent"};
+          static const char *const moon_icons[] = {"\U000F0F64", "\U000F0F67", "\U000F0F61", "\U000F0F68",
+                                                   "\U000F0F62", "\U000F0F66", "\U000F0F63", "\U000F0F65"};
+          lv_label_set_text(id(l_moon), moon_names[ph]);
+          lv_label_set_text(id(l_moon_icon), moon_icons[ph]);
+
+  # Pressure with its 3-hour tendency (Met Office wording, slightly coarser)
+  - id: update_pressure
+    then:
+      - lambda: |-
+          float p = id(s_press).state, d = id(s_pchg).state;
+          // Without a barometer on the receiver this is the area's forecast-model pressure
+          lv_label_set_text(id(l_press_cap), id(s_psrc).state == 1 ? "AREA PRESSURE" : "PRESSURE");
+          lv_label_set_text(id(v_press), units::press_str(p).c_str());
+          if (std::isnan(d) || std::isnan(p)) {
+            lv_label_set_text(id(l_ptrend), "");
+            lv_label_set_text(id(l_ptrend_icon), "");
+            return;
+          }
+          float a = fabsf(d);
+          bool up = d > 0;
+          const char *txt;
+          uint32_t col;
+          if (a < 0.5f)      { txt = "Steady"; col = ${c_dim}; }
+          else if (a < 1.6f) { txt = up ? "Rising slowly" : "Falling slowly"; col = up ? 0x86EFAC : 0xFDBA74; }
+          else if (a < 3.6f) { txt = up ? "Rising" : "Falling"; col = up ? 0x4ADE80 : 0xFB923C; }
+          else               { txt = up ? "Rising fast" : "Falling fast"; col = up ? 0x22C55E : 0xF87171; }
+          lv_label_set_text(id(l_ptrend), txt);
+          lv_label_set_text(id(l_ptrend_icon), a < 0.5f ? "\U000F0054" : (up ? "\U000F005C" : "\U000F0043"));
+          lv_obj_set_style_text_color(id(l_ptrend), lv_color_hex(col), 0);
+          lv_obj_set_style_text_color(id(l_ptrend_icon), lv_color_hex(col), 0);
+
+  # UV index with its WHO band, and the sunshine estimate
+  - id: update_uv
+    then:
+      - lambda: |-
+          float uv = id(s_uv).state, sr = id(s_solar).state;
+          if (std::isnan(uv)) {
+            lv_label_set_text(id(v_uv), "--");
+            lv_label_set_text(id(l_uvcat), "");
+          } else {
+            int u = (int) lroundf(uv);
+            static const char *const cat[] = {"Low", "Moderate", "High", "Very high", "Extreme"};
+            static const uint32_t col[] = {0x4ADE80, 0xFACC15, 0xFB923C, 0xF87171, 0xC084FC};
+            int c = u < 3 ? 0 : (u < 6 ? 1 : (u < 8 ? 2 : (u < 11 ? 3 : 4)));
+            lv_label_set_text(id(v_uv), str_sprintf("%d", u).c_str());
+            lv_label_set_text(id(l_uvcat), cat[c]);
+            lv_obj_set_style_text_color(id(l_uvcat), lv_color_hex(col[c]), 0);
+          }
+          lv_label_set_text(id(l_solar), std::isnan(sr) ? "-- W/m²" : str_sprintf("%.0f W/m²", sr).c_str());
+
+  # Four-day forecast strip: "Today|cloudy|10|8|0.7;Fri|..." from MET Norway
+  - id: update_forecast
+    then:
+      - lambda: |-
+          lv_obj_t *day[] = {id(fc_day0), id(fc_day1), id(fc_day2), id(fc_day3)};
+          lv_obj_t *ico[] = {id(fc_icon0), id(fc_icon1), id(fc_icon2), id(fc_icon3)};
+          lv_obj_t *hi[] = {id(fc_hi0), id(fc_hi1), id(fc_hi2), id(fc_hi3)};
+          lv_obj_t *lo[] = {id(fc_lo0), id(fc_lo1), id(fc_lo2), id(fc_lo3)};
+          lv_obj_t *rain[] = {id(fc_rain0), id(fc_rain1), id(fc_rain2), id(fc_rain3)};
+          lv_obj_t *col[] = {id(fc_col0), id(fc_col1), id(fc_col2), id(fc_col3)};
+          auto glyph = [](const std::string &c) -> const char * {
+            if (c == "sunny" || c == "clear-night") return "\U000F0599";
+            if (c == "partlycloudy") return "\U000F0595";
+            if (c == "rainy") return "\U000F0597";
+            if (c == "pouring") return "\U000F0596";
+            if (c == "snowy") return "\U000F0598";
+            if (c == "snowy-rainy") return "\U000F067F";
+            if (c == "lightning") return "\U000F0593";
+            if (c == "lightning-rainy") return "\U000F067E";
+            if (c == "fog") return "\U000F0591";
+            if (c == "hail") return "\U000F0592";
+            if (c == "windy" || c == "windy-variant") return "\U000F059D";
+            return "\U000F0590";
+          };
+          const std::string &s = id(t_forecast).state;
+          size_t pos = 0;
+          for (int i = 0; i < 4; i++) {
+            std::string item;
+            if (pos <= s.size()) {
+              size_t semi = s.find(';', pos);
+              item = s.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+              pos = semi == std::string::npos ? s.size() + 1 : semi + 1;
+            }
+            std::vector<std::string> f;
+            size_t a = 0;
+            while (!item.empty()) {
+              size_t b = item.find('|', a);
+              f.push_back(item.substr(a, b == std::string::npos ? std::string::npos : b - a));
+              if (b == std::string::npos) break;
+              a = b + 1;
+            }
+            if (f.size() < 5) {
+              lv_obj_add_flag(col[i], LV_OBJ_FLAG_HIDDEN);
+              continue;
+            }
+            std::string name = f[0];
+            for (auto &ch : name) ch = toupper(ch);
+            lv_label_set_text(day[i], name.c_str());
+            lv_label_set_text(ico[i], glyph(f[1]));
+            lv_label_set_text(hi[i], units::temp_whole(strtof(f[2].c_str(), nullptr)).c_str());
+            lv_label_set_text(lo[i], f[3].empty() ? "" : units::temp_whole(strtof(f[3].c_str(), nullptr)).c_str());
+            float mm = atof(f[4].c_str());
+            lv_label_set_text(rain[i], mm >= 0.1f ? (units::rain_str(mm) + " " + units::rain_unit()).c_str() : "");
+            lv_obj_remove_flag(col[i], LV_OBJ_FLAG_HIDDEN);
+          }
+          if (s.empty()) lv_obj_add_flag(id(fc_credit), LV_OBJ_FLAG_HIDDEN);
+          else lv_obj_remove_flag(id(fc_credit), LV_OBJ_FLAG_HIDDEN);
+
+  # Rain alert pill (next to the condition) and Met Office warning pill
+  # (top right)
+  - id: update_alerts
+    then:
+      - lambda: |-
+          const std::string &r = id(t_rain_alert).state;
+          std::string rt;
+          const bool wet = !std::isnan(id(s_rate).state) && id(s_rate).state > 0;
+          if (r == "started") rt = "RAIN STARTED";
+          else if (r == "soon") rt = "RAIN SOON";
+          else if (r.size() == 5 && r[2] == ':') rt = "RAIN FROM " + r;
+          if (wet) rt.clear();
+          if (rt.empty()) {
+            lv_obj_add_flag(id(rain_pill), LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_label_set_text(id(l_rain_alert), rt.c_str());
+            lv_obj_remove_flag(id(rain_pill), LV_OBJ_FLAG_HIDDEN);
+          }
+
+          // "amber|wind, rain" -> "AMBER WARNING · WIND, RAIN"
+          const std::string &w = id(t_warnings).state;
+          size_t bar = w.find('|');
+          if (bar == std::string::npos) {
+            lv_obj_add_flag(id(warn_pill), LV_OBJ_FLAG_HIDDEN);
+            return;
+          }
+          std::string level = w.substr(0, bar), kinds = w.substr(bar + 1);
+          size_t second = kinds.find(',', kinds.find(',') + 1);
+          if (kinds.find(',') != std::string::npos && second != std::string::npos)
+            kinds = kinds.substr(0, second) + " +";
+          std::string t = level + " warning · " + kinds;
+          for (auto &ch : t) ch = toupper(ch);
+          uint32_t bg = level == "red" ? 0xEF4444 : (level == "amber" ? 0xF59E0B : 0xFACC15);
+          uint32_t fg = level == "red" ? 0xFFFFFF : 0x1A1300;
+          lv_label_set_text(id(l_warn), t.c_str());
+          lv_obj_set_style_bg_color(id(warn_pill), lv_color_hex(bg), 0);
+          lv_obj_set_style_text_color(id(l_warn), lv_color_hex(fg), 0);
+          lv_obj_set_style_text_color(id(l_warn_icon), lv_color_hex(fg), 0);
+          lv_obj_remove_flag(id(warn_pill), LV_OBJ_FLAG_HIDDEN);
+
+  # Status pill and stale-data dimming. A transmitter counts as lost once
+  # its reception has been zero (or unavailable) for 2.5 minutes; its
+  # readings are dimmed and the pill says for how long.
+  - id: update_status
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          auto lost = [&](float rx, uint32_t &since) {
+            if (!std::isnan(rx) && rx > 0) { since = 0; return false; }
+            if (since == 0) since = now ? now : 1;
+            return now - since > 150000;
+          };
+          bool iss_lost = lost(id(s_rx_iss).state, id(iss_bad_since));
+          bool wind_lost = lost(id(s_rx_wind).state, id(wind_bad_since));
+          bool api_ok = id(feed).connected();
+          auto mins = [&](uint32_t since) {
+            uint32_t m = (now - since) / 60000 + 2;  // + the minute before it was reported
+            return m < 120 ? str_sprintf("%u MIN", (unsigned) m) : str_sprintf("%u H", (unsigned) (m / 60));
+          };
+          std::string text;
+          uint32_t dot;
+          if (!api_ok) {
+            text = now < 90000 ? "CONNECTING" : "NO RECEIVER";
+            dot = 0xF87171;
+          } else if (iss_lost && wind_lost) {
+            text = "NO DATA · " + mins(std::min(id(iss_bad_since), id(wind_bad_since)));
+            dot = 0xF87171;
+          } else if (iss_lost) {
+            text = "ISS LOST · " + mins(id(iss_bad_since));
+            dot = 0xFBBF24;
+          } else if (wind_lost) {
+            text = "ANEMOMETER LOST · " + mins(id(wind_bad_since));
+            dot = 0xFBBF24;
+          } else {
+            text = "LIVE";
+            dot = 0x34D399;
+          }
+          lv_label_set_text(id(l_status), text.c_str());
+          lv_obj_set_style_bg_color(id(status_dot), lv_color_hex(dot), 0);
+
+          // Dim what can't be trusted
+          static int prev = -1;
+          int state = (!api_ok ? 4 : 0) | (iss_lost ? 1 : 0) | (wind_lost ? 2 : 0);
+          if (state == prev) return;
+          prev = state;
+          const lv_opa_t DIM = 90;
+          bool iss_dim = iss_lost || !api_ok, wind_dim = wind_lost || !api_ok;
+          for (lv_obj_t *o : {id(l_temp), id(hero_details), id(cell_rate), id(cell_rday), id(cell_rmonth), id(cell_ryear)})
+            lv_obj_set_style_opa(o, iss_dim ? DIM : LV_OPA_COVER, 0);
+          for (lv_obj_t *o : {id(compass_box), id(cell_gust), id(cell_wmax)})
+            lv_obj_set_style_opa(o, wind_dim ? DIM : LV_OPA_COVER, 0);
+          for (lv_obj_t *o : {id(hero_side), id(fc_strip)})
+            lv_obj_set_style_opa(o, !api_ok ? DIM : LV_OPA_COVER, 0);
+
+  # "4 min ago" under rain today, from when the bucket last tipped
+  - id: update_last_rain
+    then:
+      - lambda: |-
+          float ts = id(s_lastrain).state;
+          auto now = id(ha_time).now();
+          if (std::isnan(ts) || !now.is_valid()) {
+            lv_label_set_text(id(l_lastrain), "");
+            lv_obj_add_flag(id(l_drop), LV_OBJ_FLAG_HIDDEN);
+            return;
+          }
+          long mins = ((long) now.timestamp - (long) ts) / 60;
+          std::string s;
+          if (mins < 1) s = "just now";
+          else if (mins < 60) s = str_sprintf("%ld min ago", mins);
+          else if (mins < 48 * 60) s = str_sprintf("%ld h ago", mins / 60);
+          else s = str_sprintf("%ld days ago", mins / 1440);
+          lv_label_set_text(id(l_lastrain), s.c_str());
+          lv_obj_remove_flag(id(l_drop), LV_OBJ_FLAG_HIDDEN);
+
+  # Feels like (wind chill below 10 °C, heat index above 27 °C), dew point,
+  # humidity and today's high / low.
+  - id: update_feels
+    then:
+      - lambda: |-
+          float t = id(s_temp).state, rh = id(s_hum).state, mph = id(s_avg).state;
+          if (!std::isnan(t)) {
+            float feels = t;
+            float kmh = std::isnan(mph) ? 0 : mph * 1.609f;
+            if (t <= 10 && kmh > 4.8f) {
+              float v = powf(kmh, 0.16f);
+              feels = 13.12f + 0.6215f * t - 11.37f * v + 0.3965f * t * v;
+            } else if (t >= 27 && !std::isnan(rh)) {
+              feels = -8.785f + 1.611f * t + 2.339f * rh - 0.1461f * t * rh - 0.01231f * t * t
+                      - 0.01642f * rh * rh + 0.002212f * t * t * rh + 0.000725f * t * rh * rh
+                      - 0.000004f * t * t * rh * rh;
+            }
+            lv_label_set_text(id(l_feels), units::temp_str(feels).c_str());
+          }
+          if (!std::isnan(rh)) {
+            lv_label_set_text(id(l_hum), str_sprintf("%.0f%%", rh).c_str());
+            if (!std::isnan(t) && rh > 0) {
+              float g = logf(rh / 100.0f) + 17.62f * t / (243.12f + t);
+              lv_label_set_text(id(l_dew), units::temp_str(243.12f * g / (17.62f - g)).c_str());
+            }
+          }
+          float hi = id(s_high).state, lo = id(s_low).state;
+          if (!std::isnan(hi)) lv_label_set_text(id(l_high), units::temp_str(hi).c_str());
+          if (!std::isnan(lo)) lv_label_set_text(id(l_low), units::temp_str(lo).c_str());
+
+  # Picks the sky for the weather and time of day (downloading only when it
+  # changes), sets the condition and starts rain, snow or lightning. The
+  # Davis rain gauge decides whether it's actually raining.
+  - id: render_weather
+    mode: restart
+    then:
+      - lvgl.animation.stop: [rain_fall_a, rain_fall_b, snow_fall_a, snow_fall_b, snow_sway]
+      - lvgl.widget.hide: [rain_layer, snow_layer]
+      - lambda: |-
+          const std::string &c = id(weather_condition).state;
+          auto is = [&c](std::initializer_list<const char *> names) {
+            for (const char *n : names)
+              if (c == n) return true;
+            return false;
+          };
+          float elevation = id(sun_elevation).state;
+          if (std::isnan(elevation)) elevation = 30.0f;
+          const int phase = elevation < -5.0f ? 0 : (elevation < 7.0f ? 1 : 2);  // night, golden, day
+          const bool dark = phase == 0 || (phase == 1 && elevation < 0.0f);
+
+          const float rate = id(s_rate).state;
+          int rain_level = 0;  // 0 dry, 1 drizzle, 2 rain, 3 heavy
+          if (!std::isnan(rate) && rate > 0) rain_level = rate < 0.5f ? 1 : (rate < 4.0f ? 2 : 3);
+          const bool thunder = is({"lightning", "lightning-rainy"});
+          const bool hail = is({"hail"});
+          const bool sleet = is({"snowy-rainy"});
+          const bool snow = hail || sleet || is({"snowy"});
+          if (snow && !sleet) rain_level = 0;  // the gauge catches melting snow
+          const bool raining = rain_level > 0;
+          const bool fog = is({"fog"});
+          const bool cloudy = is({"cloudy", "windy-variant", "rainy", "pouring"});
+          const bool unknown_sky = c == "unknown";
+          const bool partly = is({"partlycloudy"}) || unknown_sky;
+
+          static const char *const skies[] = {
+              "clear_day", "clear_dusk", "clear_night", "partly_day", "partly_dusk", "partly_night",
+              "cloudy_day", "cloudy_night", "rain_day", "rain_night", "storm_day", "storm_night",
+              "snow_day", "snow_night", "fog_day", "fog_night"};
+          int sky;
+          if (snow)                            sky = dark ? 13 : 12;
+          else if (thunder || rain_level >= 3) sky = dark ? 11 : 10;
+          else if (raining)                    sky = dark ? 9 : 8;
+          else if (fog)                        sky = dark ? 15 : 14;
+          else if (cloudy)                     sky = dark ? 7 : 6;
+          else if (partly)                     sky = phase == 0 ? 5 : (phase == 1 ? 4 : 3);
+          else                                 sky = phase == 0 ? 2 : (phase == 1 ? 1 : 0);
+          if (sky != id(sky_shown) && id(sky_loading) < 0 && (!c.empty() || raining)) {
+            id(sky_loading) = sky;
+            id(sky_online).set_url(std::string("${skies_url}/") + skies[sky] + ".jpg");
+            id(sky_online).update();
+          }
+
+          // Condition: the rain gauge wins when it disagrees with the forecast
+          std::string label;
+          if (thunder)                    label = "Thunderstorms";
+          else if (raining && !snow)      label = rain_level >= 3 ? "Heavy rain" : (rain_level == 2 ? "Rain" : "Light rain");
+          else if (hail)                  label = "Hail";
+          else if (sleet)                 label = "Sleet";
+          else if (snow)                  label = "Snow";
+          else if (fog)                   label = "Fog";
+          else if (is({"sunny"}))         label = "Sunny";
+          else if (is({"clear-night"}))   label = "Clear";
+          else if (unknown_sky)           label = "";
+          else if (partly)                label = "Partly cloudy";
+          else if (is({"cloudy"}))        label = "Cloudy";
+          else if (is({"windy", "windy-variant"})) label = "Windy";
+          else if (is({"rainy", "pouring"})) label = "Showers nearby";
+          else if (c.empty() || c == "unknown" || c == "unavailable") label = "";
+          else label = c;
+          lv_label_set_text(id(l_condition), label.c_str());
+
+          const bool night = phase == 0;
+          const char *icon;
+          if (thunder)                        icon = "\U000F067E";
+          else if (raining && !snow)          icon = rain_level >= 3 ? "\U000F0596" : "\U000F0597";
+          else if (hail)                      icon = "\U000F0592";
+          else if (sleet)                     icon = "\U000F067F";
+          else if (snow)                      icon = "\U000F0598";
+          else if (fog)                       icon = "\U000F0591";
+          else if (is({"sunny", "clear-night"})) icon = night ? "\U000F0594" : "\U000F0599";
+          else if (partly)                    icon = night ? "\U000F0F31" : "\U000F0595";
+          else if (is({"windy", "windy-variant"})) icon = "\U000F059D";
+          else                                icon = "\U000F0590";
+          lv_label_set_text(id(l_icon), icon);
+
+          if (raining && !snow) {
+            id(rain_fall_a).set_duration(rain_level >= 3 ? 560 : (rain_level == 1 ? 1250 : 860));
+            id(rain_fall_b).set_duration(rain_level >= 3 ? 680 : (rain_level == 1 ? 1450 : 1040));
+            lv_obj_set_style_opa(id(rain_layer), rain_level == 1 ? 120 : (rain_level == 2 ? 190 : LV_OPA_COVER), 0);
+            lv_obj_remove_flag(id(rain_layer), LV_OBJ_FLAG_HIDDEN);
+            id(rain_fall_a).start();
+            id(rain_fall_b).start();
+          }
+          if (snow) {
+            id(snow_fall_a).set_duration(hail ? 1500 : 8000);
+            id(snow_fall_b).set_duration(hail ? 1900 : 10500);
+            lv_obj_remove_flag(id(snow_layer), LV_OBJ_FLAG_HIDDEN);
+            id(snow_fall_a).start();
+            id(snow_fall_b).start();
+            if (!hail) id(snow_sway).start();
+          }
+          bool was = id(thunder_on);
+          id(thunder_on) = thunder;
+          if (thunder && !was) id(lightning).execute();
+
+  # ---- History charts (tap a reading) -------------------------------------
+  - id: show_chart
+    mode: restart
+    parameters:
+      kind: int
+    then:
+      - lambda: |-
+          id(chart_kind) = kind;
+          static const char *const titles[] = {"Temperature", "Humidity", "Wind", "Rain rate", "Rain today", "Daily rain", "Monthly rain", "Pressure"};
+          static const char *const subs[] = {
+            "Last 24 hours", "Last 24 hours", "Last 24 hours  ·  line: 1-minute average  ·  dashed: gusts",
+            "Last 24 hours  ·  peak in each 10 minutes", "Since midnight", "Last 10 days", "Last 12 months", "Last 24 hours"};
+          lv_label_set_text(id(ch_title), titles[kind]);
+          lv_label_set_text(id(ch_sub), subs[kind]);
+          wchart::Ui ui{id(chart_area), {id(ch_cap0), id(ch_cap1), id(ch_cap2)}, {id(ch_val0), id(ch_val1), id(ch_val2)}, {id(ch_sub0), id(ch_sub1), id(ch_sub2)}, id(f_unit)->get_lv_font(), id(f_small)->get_lv_font()};
+          wchart::message(ui, "Loading history...");
+          lv_obj_remove_flag(id(chart_overlay), LV_OBJ_FLAG_HIDDEN);
+      - lambda: |-
+          wchart::Ui ui{id(chart_area), {id(ch_cap0), id(ch_cap1), id(ch_cap2)}, {id(ch_val0), id(ch_val1), id(ch_val2)}, {id(ch_sub0), id(ch_sub1), id(ch_sub2)}, id(f_unit)->get_lv_font(), id(f_small)->get_lv_font()};
+          auto copy = [](const std::vector<wx_feed::HistPoint> &src, std::vector<wchart::Sample> &dst) {
+            dst.clear();
+            dst.reserve(src.size());
+            for (const auto &p : src) dst.push_back({p.t, p.v});
+          };
+          // "1.2;0;;3.4" -> values (empty = not recorded)
+          auto split = [](const std::string &s) {
+            std::vector<float> out;
+            size_t a = 0;
+            while (a <= s.size()) {
+              size_t b = s.find(';', a);
+              std::string item = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+              out.push_back(item.empty() ? NAN : strtof(item.c_str(), nullptr));
+              if (b == std::string::npos) break;
+              a = b + 1;
+            }
+            return out;
+          };
+          auto &p = wchart::primary();
+          p.clear();
+          wchart::secondary().clear();
+          static const char *const keys[] = {"temp", "hum", "wind_avg1", "rain_rate", "rain_day", "", "", "pressure"};
+          if (kind == wchart::RAIN_DAILY) {
+            std::vector<float> d = split(id(feed).text("rain_days"));
+            time_t start = wchart::local_midnight(::time(nullptr)) - 9 * 86400;
+            for (size_t i = 0; i < d.size() && i < 10; i++)
+              if (!std::isnan(d[i])) p.push_back({(uint32_t) (start + i * 86400 + 43200), d[i]});
+          } else if (kind == wchart::RAIN_MONTHLY) {
+            std::vector<float> m = split(id(feed).text("rain_months"));
+            for (uint32_t i = 0; i < 12; i++) p.push_back({i, i < m.size() ? m[i] : NAN});
+          } else {
+            copy(id(feed).history(keys[kind]), p);
+            if (kind == wchart::WIND) copy(id(feed).history("gust"), wchart::secondary());
+          }
+          bool empty = p.empty() || (kind == wchart::RAIN_MONTHLY && std::all_of(p.begin(), p.end(), [](const wchart::Sample &x) { return std::isnan(x.v); }));
+          if (empty) wchart::message(ui, "No history yet: the chart fills in as readings arrive");
+          else wchart::render(ui, kind);
+      - script.execute: chart_timeout
+
+  # Charts close themselves after a minute
+  - id: chart_timeout
+    mode: restart
+    then:
+      - delay: 60s
+      - lvgl.widget.hide: chart_overlay
+
+  # Occasional lightning flashes while there's thunder about
+  - id: lightning
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: return id(thunder_on);
+          then:
+            - delay: !lambda return 6000 + (esp_random() % 18000);
+            - lambda: lv_obj_set_style_bg_opa(id(flash), 150, 0);
+            - delay: 70ms
+            - lambda: lv_obj_set_style_bg_opa(id(flash), 0, 0);
+            - delay: 110ms
+            - lambda: lv_obj_set_style_bg_opa(id(flash), 90, 0);
+            - delay: 50ms
+            - lambda: lv_obj_set_style_bg_opa(id(flash), 0, 0);
+
+# ---------------------------------------------------------------------------
+# Fonts
+# ---------------------------------------------------------------------------
+font:
+  - file: fonts/Manrope-300.ttf
+    id: f_hero
+    size: 156
+    bpp: 4
+    glyphs: "0123456789.-°"
+  - file: fonts/Manrope-700.ttf
+    id: f_speed
+    size: 112
+    bpp: 4
+    glyphs: "0123456789-"
+  - file: fonts/Manrope-600.ttf
+    id: f_clock
+    size: 54
+    bpp: 4
+    glyphs: "0123456789:-"
+  - file: fonts/Manrope-600.ttf
+    id: f_med
+    size: 28
+    bpp: 4
+    glyphsets: [GF_Latin_Kernel]
+  - file: fonts/Manrope-500.ttf
+    id: f_small
+    size: 21
+    bpp: 4
+    glyphsets: [GF_Latin_Kernel]
+    glyphs: "²"
+  - file: fonts/Manrope-700.ttf
+    id: f_val
+    size: 40
+    bpp: 4
+    glyphs: "0123456789.-+°%"
+  - file: fonts/Manrope-600.ttf
+    id: f_unit
+    size: 19
+    bpp: 4
+    glyphsets: [GF_Latin_Kernel]
+  - file: fonts/Manrope-700.ttf
+    id: f_cap
+    size: 15
+    bpp: 4
+    glyphsets: [GF_Latin_Kernel]
+  - file: fonts/materialdesignicons-webfont.ttf
+    id: f_icon
+    size: 40
+    bpp: 4
+    glyphs: ["\U000F0590", "\U000F0591", "\U000F0592", "\U000F0593", "\U000F0594", "\U000F0595", "\U000F0596",
+             "\U000F0597", "\U000F0598", "\U000F0599", "\U000F059D", "\U000F067E", "\U000F067F",
+             "\U000F0F31", "\U000F05A9", "\U000F0318"]
+  - file: fonts/materialdesignicons-webfont.ttf
+    id: f_icon_small
+    size: 22
+    bpp: 4
+    # arrows (up, down, up-right, down-right, right), water drop, rain,
+    # sunrise, sunset, warning, moon phases
+    glyphs: ["\U000F005D", "\U000F0045", "\U000F005C", "\U000F0043", "\U000F0054", "\U000F058C",
+             "\U000F0597", "\U000F059C", "\U000F059B", "\U000F0026",
+             "\U000F0F64", "\U000F0F67", "\U000F0F61", "\U000F0F68",
+             "\U000F0F62", "\U000F0F66", "\U000F0F63", "\U000F0F65"]
+
+# ---------------------------------------------------------------------------
+# Layout (glass panel positions must match tools/render_console.py)
+# ---------------------------------------------------------------------------
+lvgl:
+  displays: panel
+  touchscreens:
+    - touchscreen_id: touch
+  rotation: 0   # camera at the top
+  byte_order: little_endian
+  # Shown over everything while there's no active subscription
+  top_layer:
+    widgets:
+      # Shown until the display is on Wi-Fi and has found the receiver
+      - obj:
+          id: setup_screen
+          hidden: true
+          x: 0
+          y: 0
+          width: 1024
+          height: 600
+          bg_color: 0x0A1322
+          bg_opa: 94%
+          border_width: 0
+          radius: 0
+          widgets:
+            - label:
+                id: setup_icon
+                align: TOP_MID
+                y: 120
+                text: "\U000F05A9"
+                text_font: f_icon
+                text_color: ${c_accent}
+            - label:
+                id: setup_title
+                align: TOP_MID
+                y: 180
+                text: ""
+                text_font: f_med
+                text_color: ${c_text}
+            - label:
+                id: setup_text
+                align: TOP_MID
+                y: 240
+                width: 820
+                text: ""
+                text_align: CENTER
+                text_font: f_small
+                text_color: ${c_soft}
+            - label:
+                id: setup_name
+                align: TOP_MID
+                y: 300
+                text: ""
+                text_font: f_med
+                text_color: ${c_accent}
+            - label:
+                id: setup_more
+                align: TOP_MID
+                y: 356
+                width: 820
+                text: ""
+                text_align: CENTER
+                text_font: f_small
+                text_color: ${c_soft}
+      - obj:
+          id: lock_screen
+          hidden: true
+          x: 0
+          y: 0
+          width: 1024
+          height: 600
+          bg_color: 0x0A1322
+          bg_opa: 94%
+          border_width: 0
+          radius: 0
+          widgets:
+            - label:
+                align: TOP_MID
+                y: 150
+                text: "SkyPulse Console subscription"
+                text_font: f_med
+                text_color: ${c_text}
+            - label:
+                id: lock_reason
+                align: TOP_MID
+                y: 200
+                text: ""
+                text_font: f_med
+                text_color: 0xFACC15
+            - label:
+                id: lock_how
+                align: TOP_MID
+                y: 280
+                width: 820
+                text: ""
+                text_align: CENTER
+                text_font: f_small
+                text_color: ${c_text}
+            - label:
+                id: lock_renew
+                align: TOP_MID
+                y: 430
+                width: 820
+                text: ""
+                text_align: CENTER
+                text_font: f_small
+                text_color: ${c_dim}
+  style_definitions:
+    - id: bare
+      bg_opa: TRANSP
+      border_width: 0
+      pad_all: 0
+      radius: 0
+    - id: glass
+      bg_color: 0x0A1322
+      bg_opa: 62%
+      border_color: 0xFFFFFF
+      border_opa: 18%
+      border_width: 1
+    - id: caption
+      text_font: f_cap
+      text_color: ${c_dim}
+      text_letter_space: 1
+    - id: divider
+      width: 1
+      height: 66
+      bg_color: 0xFFFFFF
+      bg_opa: 14%
+      border_width: 0
+      radius: 0
+    - id: rain_drop_style
+      bg_color: 0xD8EEFB
+      bg_grad_color: 0xD8EEFB
+      bg_grad_dir: VER
+      bg_main_opa: 0%
+      bg_grad_opa: 65%
+      bg_opa: COVER
+      border_width: 0
+      radius: 1
+    - id: snow_flake_style
+      bg_color: 0xFFFFFF
+      bg_opa: 88%
+      border_width: 0
+  pages:
+    - id: main_page
+      bg_color: 0x0B1324
+      bg_grad_color: 0x1B2B46
+      bg_grad_dir: VER
+      bg_opa: COVER
+      scrollable: false
+      widgets:
+        # ===================================================================
+        # Sky, then stand-in glass (until the sky arrives), then rain / snow
+        # ===================================================================
+        - image:
+            id: sky_image
+            src: sky_online
+            x: 0
+            y: 0
+            hidden: true
+        - obj:
+            id: fallback_disc
+            styles: glass
+            x: 582
+            y: 52
+            width: 396
+            height: 396
+            radius: 198
+        - obj:
+            id: fallback_strip
+            styles: glass
+            x: 24
+            y: 466
+            width: 976
+            height: 118
+            radius: 26
+        - obj:
+            id: rain_layer
+            styles: bare
+            width: 1024
+            height: 600
+            hidden: true
+            clickable: false
+            widgets:
+                - obj: {id: rain_00a, styles: rain_drop_style, x: 7, y: 310, width: 2, height: 22}
+                - obj: {id: rain_00b, styles: rain_drop_style, x: 7, y: -330, width: 2, height: 22}
+                - obj: {id: rain_01a, styles: rain_drop_style, x: 42, y: 490, width: 2, height: 26}
+                - obj: {id: rain_01b, styles: rain_drop_style, x: 42, y: -150, width: 2, height: 26}
+                - obj: {id: rain_02a, styles: rain_drop_style, x: 63, y: 68, width: 2, height: 22}
+                - obj: {id: rain_02b, styles: rain_drop_style, x: 63, y: -572, width: 2, height: 22}
+                - obj: {id: rain_03a, styles: rain_drop_style, x: 103, y: 562, width: 2, height: 30}
+                - obj: {id: rain_03b, styles: rain_drop_style, x: 103, y: -78, width: 2, height: 30}
+                - obj: {id: rain_04a, styles: rain_drop_style, x: 123, y: 227, width: 2, height: 30}
+                - obj: {id: rain_04b, styles: rain_drop_style, x: 123, y: -413, width: 2, height: 30}
+                - obj: {id: rain_05a, styles: rain_drop_style, x: 160, y: 176, width: 2, height: 22}
+                - obj: {id: rain_05b, styles: rain_drop_style, x: 160, y: -464, width: 2, height: 22}
+                - obj: {id: rain_06a, styles: rain_drop_style, x: 191, y: 219, width: 2, height: 22}
+                - obj: {id: rain_06b, styles: rain_drop_style, x: 191, y: -421, width: 2, height: 22}
+                - obj: {id: rain_07a, styles: rain_drop_style, x: 221, y: 278, width: 2, height: 26}
+                - obj: {id: rain_07b, styles: rain_drop_style, x: 221, y: -362, width: 2, height: 26}
+                - obj: {id: rain_08a, styles: rain_drop_style, x: 249, y: 317, width: 2, height: 30}
+                - obj: {id: rain_08b, styles: rain_drop_style, x: 249, y: -323, width: 2, height: 30}
+                - obj: {id: rain_09a, styles: rain_drop_style, x: 285, y: 88, width: 2, height: 30}
+                - obj: {id: rain_09b, styles: rain_drop_style, x: 285, y: -552, width: 2, height: 30}
+                - obj: {id: rain_10a, styles: rain_drop_style, x: 317, y: 518, width: 2, height: 26}
+                - obj: {id: rain_10b, styles: rain_drop_style, x: 317, y: -122, width: 2, height: 26}
+                - obj: {id: rain_11a, styles: rain_drop_style, x: 340, y: 253, width: 2, height: 34}
+                - obj: {id: rain_11b, styles: rain_drop_style, x: 340, y: -387, width: 2, height: 34}
+                - obj: {id: rain_12a, styles: rain_drop_style, x: 374, y: 91, width: 2, height: 30}
+                - obj: {id: rain_12b, styles: rain_drop_style, x: 374, y: -549, width: 2, height: 30}
+                - obj: {id: rain_13a, styles: rain_drop_style, x: 396, y: 298, width: 2, height: 30}
+                - obj: {id: rain_13b, styles: rain_drop_style, x: 396, y: -342, width: 2, height: 30}
+                - obj: {id: rain_14a, styles: rain_drop_style, x: 443, y: 199, width: 2, height: 34}
+                - obj: {id: rain_14b, styles: rain_drop_style, x: 443, y: -441, width: 2, height: 34}
+                - obj: {id: rain_15a, styles: rain_drop_style, x: 470, y: 295, width: 2, height: 34}
+                - obj: {id: rain_15b, styles: rain_drop_style, x: 470, y: -345, width: 2, height: 34}
+                - obj: {id: rain_16a, styles: rain_drop_style, x: 502, y: 165, width: 2, height: 26}
+                - obj: {id: rain_16b, styles: rain_drop_style, x: 502, y: -475, width: 2, height: 26}
+                - obj: {id: rain_17a, styles: rain_drop_style, x: 527, y: 265, width: 2, height: 22}
+                - obj: {id: rain_17b, styles: rain_drop_style, x: 527, y: -375, width: 2, height: 22}
+                - obj: {id: rain_18a, styles: rain_drop_style, x: 551, y: 47, width: 2, height: 34}
+                - obj: {id: rain_18b, styles: rain_drop_style, x: 551, y: -593, width: 2, height: 34}
+                - obj: {id: rain_19a, styles: rain_drop_style, x: 587, y: 531, width: 2, height: 34}
+                - obj: {id: rain_19b, styles: rain_drop_style, x: 587, y: -109, width: 2, height: 34}
+                - obj: {id: rain_20a, styles: rain_drop_style, x: 620, y: 148, width: 2, height: 26}
+                - obj: {id: rain_20b, styles: rain_drop_style, x: 620, y: -492, width: 2, height: 26}
+                - obj: {id: rain_21a, styles: rain_drop_style, x: 642, y: 422, width: 2, height: 26}
+                - obj: {id: rain_21b, styles: rain_drop_style, x: 642, y: -218, width: 2, height: 26}
+                - obj: {id: rain_22a, styles: rain_drop_style, x: 685, y: 282, width: 2, height: 26}
+                - obj: {id: rain_22b, styles: rain_drop_style, x: 685, y: -358, width: 2, height: 26}
+                - obj: {id: rain_23a, styles: rain_drop_style, x: 712, y: 446, width: 2, height: 30}
+                - obj: {id: rain_23b, styles: rain_drop_style, x: 712, y: -194, width: 2, height: 30}
+                - obj: {id: rain_24a, styles: rain_drop_style, x: 749, y: 203, width: 2, height: 30}
+                - obj: {id: rain_24b, styles: rain_drop_style, x: 749, y: -437, width: 2, height: 30}
+                - obj: {id: rain_25a, styles: rain_drop_style, x: 765, y: 63, width: 2, height: 26}
+                - obj: {id: rain_25b, styles: rain_drop_style, x: 765, y: -577, width: 2, height: 26}
+                - obj: {id: rain_26a, styles: rain_drop_style, x: 801, y: 596, width: 2, height: 26}
+                - obj: {id: rain_26b, styles: rain_drop_style, x: 801, y: -44, width: 2, height: 26}
+                - obj: {id: rain_27a, styles: rain_drop_style, x: 826, y: 339, width: 2, height: 26}
+                - obj: {id: rain_27b, styles: rain_drop_style, x: 826, y: -301, width: 2, height: 26}
+                - obj: {id: rain_28a, styles: rain_drop_style, x: 863, y: 470, width: 2, height: 22}
+                - obj: {id: rain_28b, styles: rain_drop_style, x: 863, y: -170, width: 2, height: 22}
+                - obj: {id: rain_29a, styles: rain_drop_style, x: 885, y: 365, width: 2, height: 22}
+                - obj: {id: rain_29b, styles: rain_drop_style, x: 885, y: -275, width: 2, height: 22}
+                - obj: {id: rain_30a, styles: rain_drop_style, x: 924, y: 334, width: 2, height: 22}
+                - obj: {id: rain_30b, styles: rain_drop_style, x: 924, y: -306, width: 2, height: 22}
+                - obj: {id: rain_31a, styles: rain_drop_style, x: 955, y: 295, width: 2, height: 30}
+                - obj: {id: rain_31b, styles: rain_drop_style, x: 955, y: -345, width: 2, height: 30}
+                - obj: {id: rain_32a, styles: rain_drop_style, x: 980, y: 420, width: 2, height: 22}
+                - obj: {id: rain_32b, styles: rain_drop_style, x: 980, y: -220, width: 2, height: 22}
+                - obj: {id: rain_33a, styles: rain_drop_style, x: 1015, y: 196, width: 2, height: 34}
+                - obj: {id: rain_33b, styles: rain_drop_style, x: 1015, y: -444, width: 2, height: 34}
+        - obj:
+            id: snow_layer
+            styles: bare
+            width: 1024
+            height: 600
+            hidden: true
+            clickable: false
+            widgets:
+                - obj: {id: snow_00a, styles: snow_flake_style, x: 9, y: 139, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_00b, styles: snow_flake_style, x: 9, y: -501, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_01a, styles: snow_flake_style, x: 51, y: 162, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_01b, styles: snow_flake_style, x: 51, y: -478, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_02a, styles: snow_flake_style, x: 97, y: 9, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_02b, styles: snow_flake_style, x: 97, y: -631, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_03a, styles: snow_flake_style, x: 119, y: 465, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_03b, styles: snow_flake_style, x: 119, y: -175, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_04a, styles: snow_flake_style, x: 169, y: 371, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_04b, styles: snow_flake_style, x: 169, y: -269, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_05a, styles: snow_flake_style, x: 215, y: 99, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_05b, styles: snow_flake_style, x: 215, y: -541, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_06a, styles: snow_flake_style, x: 243, y: 434, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_06b, styles: snow_flake_style, x: 243, y: -206, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_07a, styles: snow_flake_style, x: 279, y: 60, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_07b, styles: snow_flake_style, x: 279, y: -580, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_08a, styles: snow_flake_style, x: 317, y: 172, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_08b, styles: snow_flake_style, x: 317, y: -468, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_09a, styles: snow_flake_style, x: 376, y: 153, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_09b, styles: snow_flake_style, x: 376, y: -487, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_10a, styles: snow_flake_style, x: 396, y: 559, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_10b, styles: snow_flake_style, x: 396, y: -81, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_11a, styles: snow_flake_style, x: 452, y: 255, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_11b, styles: snow_flake_style, x: 452, y: -385, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_12a, styles: snow_flake_style, x: 475, y: 125, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_12b, styles: snow_flake_style, x: 475, y: -515, width: 10, height: 10, radius: 10}
+                - obj: {id: snow_13a, styles: snow_flake_style, x: 522, y: 419, width: 12, height: 12, radius: 12}
+                - obj: {id: snow_13b, styles: snow_flake_style, x: 522, y: -221, width: 12, height: 12, radius: 12}
+                - obj: {id: snow_14a, styles: snow_flake_style, x: 559, y: 489, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_14b, styles: snow_flake_style, x: 559, y: -151, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_15a, styles: snow_flake_style, x: 599, y: 449, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_15b, styles: snow_flake_style, x: 599, y: -191, width: 9, height: 9, radius: 9}
+                - obj: {id: snow_16a, styles: snow_flake_style, x: 647, y: 37, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_16b, styles: snow_flake_style, x: 647, y: -603, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_17a, styles: snow_flake_style, x: 684, y: 454, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_17b, styles: snow_flake_style, x: 684, y: -186, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_18a, styles: snow_flake_style, x: 731, y: 438, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_18b, styles: snow_flake_style, x: 731, y: -202, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_19a, styles: snow_flake_style, x: 765, y: 192, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_19b, styles: snow_flake_style, x: 765, y: -448, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_20a, styles: snow_flake_style, x: 791, y: 260, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_20b, styles: snow_flake_style, x: 791, y: -380, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_21a, styles: snow_flake_style, x: 836, y: 538, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_21b, styles: snow_flake_style, x: 836, y: -102, width: 7, height: 7, radius: 7}
+                - obj: {id: snow_22a, styles: snow_flake_style, x: 876, y: 427, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_22b, styles: snow_flake_style, x: 876, y: -213, width: 8, height: 8, radius: 8}
+                - obj: {id: snow_23a, styles: snow_flake_style, x: 912, y: 332, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_23b, styles: snow_flake_style, x: 912, y: -308, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_24a, styles: snow_flake_style, x: 958, y: 578, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_24b, styles: snow_flake_style, x: 958, y: -62, width: 6, height: 6, radius: 6}
+                - obj: {id: snow_25a, styles: snow_flake_style, x: 1005, y: 412, width: 12, height: 12, radius: 12}
+                - obj: {id: snow_25b, styles: snow_flake_style, x: 1005, y: -228, width: 12, height: 12, radius: 12}
+
+        # ===================================================================
+        # Clock and status
+        # ===================================================================
+        - label:
+            id: l_time
+            x: 40
+            y: 18
+            text: "--:--"
+            text_font: f_clock
+            text_color: ${c_text}
+        - label:
+            id: l_date
+            x: 42
+            y: 88
+            text: ""
+            text_font: f_small
+            text_color: ${c_soft}
+        # Sunrise, sunset and moon phase, under the date
+        - obj:
+            id: sun_row
+            styles: bare
+            x: 40
+            y: 118
+            width: 520
+            height: 30
+            clickable: false
+            layout:
+              type: flex
+              flex_flow: ROW
+              flex_align_cross: CENTER
+              pad_column: 6
+            widgets:
+              - label: {text: "\U000F059C", text_font: f_icon_small, text_color: "${c_accent}"}
+              - label: {id: l_sunrise, text: "--:--", text_font: f_small, text_color: "${c_soft}", pad_right: 12}
+              - label: {text: "\U000F059B", text_font: f_icon_small, text_color: "0xFB923C"}
+              - label: {id: l_sunset, text: "--:--", text_font: f_small, text_color: "${c_soft}", pad_right: 12}
+              - label: {id: l_moon_icon, text: "\U000F0F62", text_font: f_icon_small, text_color: "${c_soft}"}
+              - label: {id: l_moon, text: "", text_font: f_small, text_color: "${c_soft}"}
+
+        # Four-day forecast, top centre
+        - obj:
+            id: fc_strip
+            styles: bare
+            x: 316
+            y: 8
+            width: 292
+            height: 128
+            clickable: false
+            widgets:
+              - label:
+                  id: fc_credit
+                  hidden: true
+                  # right-aligned and short, so long moon names beside it don't collide
+                  align: TOP_RIGHT
+                  y: 110
+                  text: "MET Norway"
+                  styles: caption
+              - obj:
+                  id: fc_col0
+                  styles: bare
+                  hidden: true
+                  x: 0
+                  y: 0
+                  width: 73
+                  height: 106
+                  widgets:
+                    - label: {id: fc_day0, align: TOP_MID, y: 2, text: "", styles: caption}
+                    - label: {id: fc_icon0, align: TOP_MID, y: 18, text: "", text_font: f_icon, text_color: "${c_text}"}
+                    - obj:
+                        styles: bare
+                        align: TOP_MID
+                        y: 60
+                        width: SIZE_CONTENT
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: ROW
+                          pad_column: 5
+                        widgets:
+                          - label: {id: fc_hi0, text: "", text_font: f_small, text_color: "${c_text}"}
+                          - label: {id: fc_lo0, text: "", text_font: f_small, text_color: "${c_dim}"}
+                    - label: {id: fc_rain0, align: TOP_MID, y: 88, text: "", text_font: f_cap, text_color: "${c_rain}"}
+              - obj:
+                  id: fc_col1
+                  styles: bare
+                  hidden: true
+                  x: 73
+                  y: 0
+                  width: 73
+                  height: 106
+                  widgets:
+                    - label: {id: fc_day1, align: TOP_MID, y: 2, text: "", styles: caption}
+                    - label: {id: fc_icon1, align: TOP_MID, y: 18, text: "", text_font: f_icon, text_color: "${c_text}"}
+                    - obj:
+                        styles: bare
+                        align: TOP_MID
+                        y: 60
+                        width: SIZE_CONTENT
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: ROW
+                          pad_column: 5
+                        widgets:
+                          - label: {id: fc_hi1, text: "", text_font: f_small, text_color: "${c_text}"}
+                          - label: {id: fc_lo1, text: "", text_font: f_small, text_color: "${c_dim}"}
+                    - label: {id: fc_rain1, align: TOP_MID, y: 88, text: "", text_font: f_cap, text_color: "${c_rain}"}
+              - obj:
+                  id: fc_col2
+                  styles: bare
+                  hidden: true
+                  x: 146
+                  y: 0
+                  width: 73
+                  height: 106
+                  widgets:
+                    - label: {id: fc_day2, align: TOP_MID, y: 2, text: "", styles: caption}
+                    - label: {id: fc_icon2, align: TOP_MID, y: 18, text: "", text_font: f_icon, text_color: "${c_text}"}
+                    - obj:
+                        styles: bare
+                        align: TOP_MID
+                        y: 60
+                        width: SIZE_CONTENT
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: ROW
+                          pad_column: 5
+                        widgets:
+                          - label: {id: fc_hi2, text: "", text_font: f_small, text_color: "${c_text}"}
+                          - label: {id: fc_lo2, text: "", text_font: f_small, text_color: "${c_dim}"}
+                    - label: {id: fc_rain2, align: TOP_MID, y: 88, text: "", text_font: f_cap, text_color: "${c_rain}"}
+              - obj:
+                  id: fc_col3
+                  styles: bare
+                  hidden: true
+                  x: 219
+                  y: 0
+                  width: 73
+                  height: 106
+                  widgets:
+                    - label: {id: fc_day3, align: TOP_MID, y: 2, text: "", styles: caption}
+                    - label: {id: fc_icon3, align: TOP_MID, y: 18, text: "", text_font: f_icon, text_color: "${c_text}"}
+                    - obj:
+                        styles: bare
+                        align: TOP_MID
+                        y: 60
+                        width: SIZE_CONTENT
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: ROW
+                          pad_column: 5
+                        widgets:
+                          - label: {id: fc_hi3, text: "", text_font: f_small, text_color: "${c_text}"}
+                          - label: {id: fc_lo3, text: "", text_font: f_small, text_color: "${c_dim}"}
+                    - label: {id: fc_rain3, align: TOP_MID, y: 88, text: "", text_font: f_cap, text_color: "${c_rain}"}
+        # Top right: Met Office warning (when there is one) and status
+        - obj:
+            styles: bare
+            align: TOP_RIGHT
+            x: -24
+            y: 16
+            width: 620
+            height: 30
+            clickable: false
+            layout:
+              type: flex
+              flex_flow: ROW
+              flex_align_main: END
+              flex_align_cross: CENTER
+              pad_column: 8
+            widgets:
+              - obj:
+                  id: warn_pill
+                  styles: bare
+                  hidden: true
+                  width: SIZE_CONTENT
+                  height: 30
+                  radius: 15
+                  pad_left: 12
+                  pad_right: 14
+                  bg_color: 0xFACC15
+                  bg_opa: COVER
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 6
+                  widgets:
+                    - label: {id: l_warn_icon, text: "\U000F0026", text_font: f_icon_small, text_color: "0x1A1300"}
+                    - label: {id: l_warn, text: "", text_font: f_cap, text_color: "0x1A1300", text_letter_space: 1}
+              - obj:
+                  id: status_pill
+                  styles: bare
+                  width: SIZE_CONTENT
+                  height: 30
+                  radius: 15
+                  pad_left: 14
+                  pad_right: 14
+                  bg_color: 0x000000
+                  bg_opa: 28%
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 8
+                  widgets:
+                    - obj:
+                        id: status_dot
+                        styles: bare
+                        width: 8
+                        height: 8
+                        radius: 4
+                        bg_color: 0xF87171
+                        bg_opa: COVER
+                    - label:
+                        id: l_status
+                        text: "CONNECTING"
+                        text_font: f_cap
+                        text_color: ${c_soft}
+                        text_letter_space: 1
+
+        # ===================================================================
+        # Hero: condition (+ rain alert), temperature, pressure and UV,
+        # feels like, humidity, high / low
+        # ===================================================================
+        - obj:
+            id: cond_row
+            styles: bare
+            x: 36
+            y: 150
+            width: 548
+            height: 46
+            clickable: false
+            layout:
+              type: flex
+              flex_flow: ROW
+              flex_align_cross: CENTER
+              pad_column: 12
+            widgets:
+              - label:
+                  id: l_icon
+                  text: "\U000F0590"
+                  text_font: f_icon
+                  text_color: ${c_text}
+              - label:
+                  id: l_condition
+                  text: ""
+                  text_font: f_med
+                  text_color: ${c_text}
+              - obj:
+                  id: rain_pill
+                  styles: bare
+                  hidden: true
+                  width: SIZE_CONTENT
+                  height: 28
+                  radius: 14
+                  pad_left: 10
+                  pad_right: 12
+                  bg_color: ${c_rain}
+                  bg_opa: COVER
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 5
+                  widgets:
+                    - label: {text: "\U000F0597", text_font: f_icon_small, text_color: "0x0B1324"}
+                    - label: {id: l_rain_alert, text: "", text_font: f_cap, text_color: "0x0B1324", text_letter_space: 1}
+        - label:
+            id: l_temp
+            x: 28
+            y: 184
+            text: "--"
+            text_font: f_hero
+            text_color: ${c_text}
+        - obj:
+            id: hero_side
+            styles: bare
+            x: 420
+            y: 200
+            width: 160
+            height: 176
+            clickable: false
+            widgets:
+              - label: {id: l_press_cap, styles: caption, x: 0, y: 0, text: "PRESSURE"}
+              - obj:
+                  styles: bare
+                  x: 0
+                  y: 16
+                  width: 160
+                  height: 40
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: END
+                    pad_column: 6
+                  widgets:
+                    - label: {id: v_press, text: "--", text_font: f_med, text_color: "${c_text}"}
+                    - label: {id: u_press, text: "hPa", text_font: f_unit, text_color: "${c_dim}", pad_bottom: 4}
+              - obj:
+                  styles: bare
+                  x: -2
+                  y: 56
+                  width: 162
+                  height: 28
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 3
+                  widgets:
+                    - label: {id: l_ptrend_icon, text: "", text_font: f_icon_small, text_color: "${c_dim}"}
+                    - label: {id: l_ptrend, text: "", text_font: f_small, text_color: "${c_dim}"}
+              - label: {styles: caption, x: 0, y: 98, text: "UV INDEX"}
+              - obj:
+                  styles: bare
+                  x: 0
+                  y: 114
+                  width: 160
+                  height: 40
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: END
+                    pad_column: 8
+                  widgets:
+                    - label: {id: v_uv, text: "--", text_font: f_med, text_color: "${c_text}"}
+                    - label: {id: l_uvcat, text: "", text_font: f_small, text_color: "${c_dim}", pad_bottom: 3}
+              - label: {id: l_solar, x: 0, y: 152, text: "-- W/m²", text_font: f_small, text_color: "${c_dim}"}
+        - obj:
+            id: hero_details
+            styles: bare
+            x: 40
+            y: 384
+            width: 540
+            height: 60
+            widgets:
+              - label: {styles: caption, x: 0, y: 0, text: "FEELS LIKE"}
+              - label: {id: l_feels, x: 0, y: 18, text: "--", text_font: f_med, text_color: "${c_text}"}
+              - label: {styles: caption, x: 130, y: 0, text: "HUMIDITY"}
+              - label: {id: l_hum, x: 130, y: 18, text: "--", text_font: f_med, text_color: "${c_text}"}
+              - label: {styles: caption, x: 252, y: 0, text: "DEW POINT"}
+              - label: {id: l_dew, x: 252, y: 18, text: "--", text_font: f_med, text_color: "${c_text}"}
+              - label: {styles: caption, x: 382, y: 0, text: "HIGH / LOW"}
+              - label: {text: "\U000F005D", x: 378, y: 24, text_font: f_icon_small, text_color: "0xFCA5A5"}
+              - label: {id: l_high, x: 398, y: 22, text: "--", text_font: f_small, text_color: "${c_text}"}
+              - label: {text: "\U000F0045", x: 452, y: 24, text_font: f_icon_small, text_color: "0x93C5FD"}
+              - label: {id: l_low, x: 472, y: 22, text: "--", text_font: f_small, text_color: "${c_text}"}
+
+        # ===================================================================
+        # Wind compass
+        # ===================================================================
+        - obj:
+            id: compass_box
+            styles: bare
+            x: 582
+            y: 52
+            width: 396
+            height: 396
+            widgets:
+              - meter:
+                  styles: bare
+                  align: CENTER
+                  width: 396
+                  height: 396
+                  pad_all: 12
+                  pivot:
+                    bg_opa: TRANSP
+                    width: 0
+                    height: 0
+                  scales:
+                    - range_from: 0
+                      range_to: 360
+                      angle_range: 360
+                      rotation: 270
+                      ticks:
+                        count: 73
+                        width: 2
+                        length: 9
+                        color: 0x8592A6
+                    - range_from: 0
+                      range_to: 360
+                      angle_range: 360
+                      rotation: 270
+                      ticks:
+                        count: 9
+                        width: 3
+                        length: 16
+                        color: 0xE2E8F0
+              - arc:
+                  id: dir_band
+                  align: CENTER
+                  width: 336
+                  height: 336
+                  hidden: true
+                  adjustable: false
+                  clickable: false
+                  start_angle: 0
+                  end_angle: 1
+                  arc_width: 14
+                  arc_color: ${c_accent}
+                  arc_opa: 30%
+                  arc_rounded: true
+                  indicator:
+                    arc_opa: TRANSP
+                  knob:
+                    bg_opa: TRANSP
+                    pad_all: 0
+              - arc:
+                  id: dir_ptr
+                  align: CENTER
+                  width: 336
+                  height: 336
+                  hidden: true
+                  adjustable: false
+                  clickable: false
+                  start_angle: 0
+                  end_angle: 1
+                  arc_width: 14
+                  arc_color: ${c_accent}
+                  arc_opa: COVER
+                  arc_rounded: true
+                  indicator:
+                    arc_opa: TRANSP
+                  knob:
+                    bg_opa: TRANSP
+                    pad_all: 0
+              - label: {align: CENTER, y: -130, text: "N", text_font: f_med, text_color: "${c_accent}"}
+              - label: {align: CENTER, y: 130, text: "S", text_font: f_med, text_color: "${c_dim}"}
+              - label: {align: CENTER, x: 132, text: "E", text_font: f_med, text_color: "${c_dim}"}
+              - label: {align: CENTER, x: -132, text: "W", text_font: f_med, text_color: "${c_dim}"}
+              - label:
+                  id: l_avg10
+                  align: CENTER
+                  y: -98
+                  text: "10-MIN AVG  --"
+                  text_font: f_small
+                  text_color: ${c_dim}
+              - label:
+                  id: l_speed
+                  align: CENTER
+                  y: -24
+                  text: "--"
+                  text_font: f_speed
+                  text_color: ${c_text}
+              - label:
+                  align: CENTER
+                  y: 34
+                  id: u_speed_cap
+                  text: "MPH"
+                  styles: caption
+              - label:
+                  id: l_dir
+                  align: CENTER
+                  y: 64
+                  text: "--"
+                  text_font: f_med
+                  text_color: ${c_text}
+              - label:
+                  id: l_beaufort
+                  align: CENTER
+                  y: 96
+                  text: ""
+                  text_font: f_small
+                  text_color: ${c_accent}
+
+        # ===================================================================
+        # Bottom strip: wind and rain figures
+        # ===================================================================
+        - obj:
+            styles: bare
+            x: 24
+            y: 466
+            width: 976
+            height: 118
+            widgets:
+            - obj:
+                id: cell_gust
+                styles: bare
+                x: 0
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "GUST"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_gust
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_gust
+                            text: "mph"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+            - obj:
+                id: cell_wmax
+                styles: bare
+                x: 163
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "MAX TODAY"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_wmax
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_wmax
+                            text: "mph"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+                  - label:
+                      id: l_wmax_at
+                      x: 24
+                      y: 90
+                      text: ""
+                      text_font: f_unit
+                      text_color: ${c_dim}
+            - obj:
+                styles: divider
+                x: 163
+                y: 26
+            - obj:
+                id: cell_rate
+                styles: bare
+                x: 325
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "RAIN RATE"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_rate
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_rate
+                            text: "mm/h"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+                  - label:
+                      id: l_ratemax
+                      x: 24
+                      y: 90
+                      text: ""
+                      text_font: f_unit
+                      text_color: ${c_dim}
+            - obj:
+                styles: divider
+                x: 325
+                y: 26
+            - obj:
+                id: cell_rday
+                styles: bare
+                x: 488
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "RAIN TODAY"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_rday
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_rday
+                            text: "mm"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+                  - label:
+                      id: l_drop
+                      x: 21
+                      y: 90
+                      hidden: true
+                      text: "\U000F058C"
+                      text_font: f_icon_small
+                      text_color: ${c_rain}
+                  - label:
+                      id: l_lastrain
+                      x: 44
+                      y: 90
+                      text: ""
+                      text_font: f_unit
+                      text_color: ${c_rain}
+            - obj:
+                styles: divider
+                x: 488
+                y: 26
+            - obj:
+                id: cell_rmonth
+                styles: bare
+                x: 651
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "THIS MONTH"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_rmonth
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_rmonth
+                            text: "mm"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+            - obj:
+                styles: divider
+                x: 651
+                y: 26
+            - obj:
+                id: cell_ryear
+                styles: bare
+                x: 813
+                y: 0
+                width: 163
+                height: 118
+                widgets:
+                  - label:
+                      styles: caption
+                      x: 24
+                      y: 20
+                      text: "THIS YEAR"
+                  - obj:
+                      styles: bare
+                      x: 22
+                      y: 40
+                      width: 140
+                      height: 52
+                      layout:
+                        type: flex
+                        flex_flow: ROW
+                        flex_align_cross: END
+                        pad_column: 6
+                      widgets:
+                        - label:
+                            id: v_ryear
+                            text: "--"
+                            text_font: f_val
+                            text_color: ${c_text}
+                        - label:
+                            id: u_ryear
+                            text: "mm"
+                            text_font: f_unit
+                            text_color: ${c_dim}
+                            pad_bottom: 6
+            - obj:
+                styles: divider
+                x: 813
+                y: 26
+
+        # ===================================================================
+        # Tap zones: open the history chart for that reading
+        # ===================================================================
+        - obj:
+            styles: bare
+            x: 20
+            y: 150
+            width: 390
+            height: 226
+            on_click:
+              - script.execute: {id: show_chart, kind: 0}
+        - obj:
+            styles: bare
+            x: 412
+            y: 190
+            width: 168
+            height: 186
+            on_click:
+              - script.execute: {id: show_chart, kind: 7}
+        - obj:
+            styles: bare
+            x: 30
+            y: 376
+            width: 124
+            height: 76
+            on_click:
+              - script.execute: {id: show_chart, kind: 0}
+        - obj:
+            styles: bare
+            x: 156
+            y: 376
+            width: 250
+            height: 76
+            on_click:
+              - script.execute: {id: show_chart, kind: 1}
+        - obj:
+            styles: bare
+            x: 408
+            y: 376
+            width: 170
+            height: 76
+            on_click:
+              - script.execute: {id: show_chart, kind: 0}
+        - obj:
+            styles: bare
+            x: 582
+            y: 52
+            width: 396
+            height: 396
+            on_click:
+              - script.execute: {id: show_chart, kind: 2}
+        - obj:
+            styles: bare
+            x: 24
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 2}
+        - obj:
+            styles: bare
+            x: 187
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 2}
+        - obj:
+            styles: bare
+            x: 349
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 3}
+        - obj:
+            styles: bare
+            x: 512
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 4}
+        - obj:
+            styles: bare
+            x: 675
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 5}
+        - obj:
+            styles: bare
+            x: 837
+            y: 466
+            width: 163
+            height: 118
+            on_click:
+              - script.execute: {id: show_chart, kind: 6}
+
+        # ===================================================================
+        # History chart overlay
+        # ===================================================================
+        - obj:
+            id: chart_overlay
+            styles: bare
+            width: 1024
+            height: 600
+            hidden: true
+            bg_color: 0x060B16
+            bg_opa: 92%
+            on_click:
+              - lvgl.widget.hide: chart_overlay
+              - script.stop: chart_timeout
+            widgets:
+              - label: {id: ch_title, x: 40, y: 26, text: "", text_font: f_med, text_color: "${c_text}"}
+              - label: {id: ch_sub, x: 40, y: 64, text: "", text_font: f_small, text_color: "${c_dim}"}
+              - label: {align: TOP_RIGHT, x: -36, y: 34, text: "TAP TO CLOSE", styles: caption}
+              - label: {id: ch_cap0, x: 40, y: 108, text: "", styles: caption}
+              - obj:
+                  styles: bare
+                  x: 38
+                  y: 126
+                  width: 310
+                  height: 56
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: END
+                    pad_column: 8
+                  widgets:
+                    - label: {id: ch_val0, text: "", text_font: f_val, text_color: "${c_text}"}
+                    - label: {id: ch_sub0, text: "", text_font: f_unit, text_color: "${c_dim}", pad_bottom: 6}
+              - label: {id: ch_cap1, x: 360, y: 108, text: "", styles: caption}
+              - obj:
+                  styles: bare
+                  x: 358
+                  y: 126
+                  width: 310
+                  height: 56
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: END
+                    pad_column: 8
+                  widgets:
+                    - label: {id: ch_val1, text: "", text_font: f_val, text_color: "${c_text}"}
+                    - label: {id: ch_sub1, text: "", text_font: f_unit, text_color: "${c_dim}", pad_bottom: 6}
+              - label: {id: ch_cap2, x: 680, y: 108, text: "", styles: caption}
+              - obj:
+                  styles: bare
+                  x: 678
+                  y: 126
+                  width: 310
+                  height: 56
+                  clickable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_cross: END
+                    pad_column: 8
+                  widgets:
+                    - label: {id: ch_val2, text: "", text_font: f_val, text_color: "${c_text}"}
+                    - label: {id: ch_sub2, text: "", text_font: f_unit, text_color: "${c_dim}", pad_bottom: 6}
+              - obj:
+                  id: chart_area
+                  styles: bare
+                  x: 24
+                  y: 214
+                  width: 976
+                  height: 300
+                  clickable: false
+
+        # Lightning flash (on top of everything, invisible until a strike)
+        - obj:
+            id: flash
+            styles: bare
+            clickable: false
+            width: 1024
+            height: 600
+            bg_color: 0xE8EEFF
+            bg_opa: TRANSP
+
+  animations:
+    - id: rain_fall_a
+      duration: 900ms
+      loop: true
+      widgets:
+        - {id: rain_00a, translate_y: {from: 0, to: 640}}
+        - {id: rain_00b, translate_y: {from: 0, to: 640}}
+        - {id: rain_02a, translate_y: {from: 0, to: 640}}
+        - {id: rain_02b, translate_y: {from: 0, to: 640}}
+        - {id: rain_04a, translate_y: {from: 0, to: 640}}
+        - {id: rain_04b, translate_y: {from: 0, to: 640}}
+        - {id: rain_06a, translate_y: {from: 0, to: 640}}
+        - {id: rain_06b, translate_y: {from: 0, to: 640}}
+        - {id: rain_08a, translate_y: {from: 0, to: 640}}
+        - {id: rain_08b, translate_y: {from: 0, to: 640}}
+        - {id: rain_10a, translate_y: {from: 0, to: 640}}
+        - {id: rain_10b, translate_y: {from: 0, to: 640}}
+        - {id: rain_12a, translate_y: {from: 0, to: 640}}
+        - {id: rain_12b, translate_y: {from: 0, to: 640}}
+        - {id: rain_14a, translate_y: {from: 0, to: 640}}
+        - {id: rain_14b, translate_y: {from: 0, to: 640}}
+        - {id: rain_16a, translate_y: {from: 0, to: 640}}
+        - {id: rain_16b, translate_y: {from: 0, to: 640}}
+        - {id: rain_18a, translate_y: {from: 0, to: 640}}
+        - {id: rain_18b, translate_y: {from: 0, to: 640}}
+        - {id: rain_20a, translate_y: {from: 0, to: 640}}
+        - {id: rain_20b, translate_y: {from: 0, to: 640}}
+        - {id: rain_22a, translate_y: {from: 0, to: 640}}
+        - {id: rain_22b, translate_y: {from: 0, to: 640}}
+        - {id: rain_24a, translate_y: {from: 0, to: 640}}
+        - {id: rain_24b, translate_y: {from: 0, to: 640}}
+        - {id: rain_26a, translate_y: {from: 0, to: 640}}
+        - {id: rain_26b, translate_y: {from: 0, to: 640}}
+        - {id: rain_28a, translate_y: {from: 0, to: 640}}
+        - {id: rain_28b, translate_y: {from: 0, to: 640}}
+        - {id: rain_30a, translate_y: {from: 0, to: 640}}
+        - {id: rain_30b, translate_y: {from: 0, to: 640}}
+        - {id: rain_32a, translate_y: {from: 0, to: 640}}
+        - {id: rain_32b, translate_y: {from: 0, to: 640}}
+    - id: rain_fall_b
+      duration: 1100ms
+      loop: true
+      widgets:
+        - {id: rain_01a, translate_y: {from: 0, to: 640}}
+        - {id: rain_01b, translate_y: {from: 0, to: 640}}
+        - {id: rain_03a, translate_y: {from: 0, to: 640}}
+        - {id: rain_03b, translate_y: {from: 0, to: 640}}
+        - {id: rain_05a, translate_y: {from: 0, to: 640}}
+        - {id: rain_05b, translate_y: {from: 0, to: 640}}
+        - {id: rain_07a, translate_y: {from: 0, to: 640}}
+        - {id: rain_07b, translate_y: {from: 0, to: 640}}
+        - {id: rain_09a, translate_y: {from: 0, to: 640}}
+        - {id: rain_09b, translate_y: {from: 0, to: 640}}
+        - {id: rain_11a, translate_y: {from: 0, to: 640}}
+        - {id: rain_11b, translate_y: {from: 0, to: 640}}
+        - {id: rain_13a, translate_y: {from: 0, to: 640}}
+        - {id: rain_13b, translate_y: {from: 0, to: 640}}
+        - {id: rain_15a, translate_y: {from: 0, to: 640}}
+        - {id: rain_15b, translate_y: {from: 0, to: 640}}
+        - {id: rain_17a, translate_y: {from: 0, to: 640}}
+        - {id: rain_17b, translate_y: {from: 0, to: 640}}
+        - {id: rain_19a, translate_y: {from: 0, to: 640}}
+        - {id: rain_19b, translate_y: {from: 0, to: 640}}
+        - {id: rain_21a, translate_y: {from: 0, to: 640}}
+        - {id: rain_21b, translate_y: {from: 0, to: 640}}
+        - {id: rain_23a, translate_y: {from: 0, to: 640}}
+        - {id: rain_23b, translate_y: {from: 0, to: 640}}
+        - {id: rain_25a, translate_y: {from: 0, to: 640}}
+        - {id: rain_25b, translate_y: {from: 0, to: 640}}
+        - {id: rain_27a, translate_y: {from: 0, to: 640}}
+        - {id: rain_27b, translate_y: {from: 0, to: 640}}
+        - {id: rain_29a, translate_y: {from: 0, to: 640}}
+        - {id: rain_29b, translate_y: {from: 0, to: 640}}
+        - {id: rain_31a, translate_y: {from: 0, to: 640}}
+        - {id: rain_31b, translate_y: {from: 0, to: 640}}
+        - {id: rain_33a, translate_y: {from: 0, to: 640}}
+        - {id: rain_33b, translate_y: {from: 0, to: 640}}
+    - id: snow_fall_a
+      duration: 8000ms
+      loop: true
+      widgets:
+        - {id: snow_00a, translate_y: {from: 0, to: 640}}
+        - {id: snow_00b, translate_y: {from: 0, to: 640}}
+        - {id: snow_02a, translate_y: {from: 0, to: 640}}
+        - {id: snow_02b, translate_y: {from: 0, to: 640}}
+        - {id: snow_04a, translate_y: {from: 0, to: 640}}
+        - {id: snow_04b, translate_y: {from: 0, to: 640}}
+        - {id: snow_06a, translate_y: {from: 0, to: 640}}
+        - {id: snow_06b, translate_y: {from: 0, to: 640}}
+        - {id: snow_08a, translate_y: {from: 0, to: 640}}
+        - {id: snow_08b, translate_y: {from: 0, to: 640}}
+        - {id: snow_10a, translate_y: {from: 0, to: 640}}
+        - {id: snow_10b, translate_y: {from: 0, to: 640}}
+        - {id: snow_12a, translate_y: {from: 0, to: 640}}
+        - {id: snow_12b, translate_y: {from: 0, to: 640}}
+        - {id: snow_14a, translate_y: {from: 0, to: 640}}
+        - {id: snow_14b, translate_y: {from: 0, to: 640}}
+        - {id: snow_16a, translate_y: {from: 0, to: 640}}
+        - {id: snow_16b, translate_y: {from: 0, to: 640}}
+        - {id: snow_18a, translate_y: {from: 0, to: 640}}
+        - {id: snow_18b, translate_y: {from: 0, to: 640}}
+        - {id: snow_20a, translate_y: {from: 0, to: 640}}
+        - {id: snow_20b, translate_y: {from: 0, to: 640}}
+        - {id: snow_22a, translate_y: {from: 0, to: 640}}
+        - {id: snow_22b, translate_y: {from: 0, to: 640}}
+        - {id: snow_24a, translate_y: {from: 0, to: 640}}
+        - {id: snow_24b, translate_y: {from: 0, to: 640}}
+    - id: snow_fall_b
+      duration: 10500ms
+      loop: true
+      widgets:
+        - {id: snow_01a, translate_y: {from: 0, to: 640}}
+        - {id: snow_01b, translate_y: {from: 0, to: 640}}
+        - {id: snow_03a, translate_y: {from: 0, to: 640}}
+        - {id: snow_03b, translate_y: {from: 0, to: 640}}
+        - {id: snow_05a, translate_y: {from: 0, to: 640}}
+        - {id: snow_05b, translate_y: {from: 0, to: 640}}
+        - {id: snow_07a, translate_y: {from: 0, to: 640}}
+        - {id: snow_07b, translate_y: {from: 0, to: 640}}
+        - {id: snow_09a, translate_y: {from: 0, to: 640}}
+        - {id: snow_09b, translate_y: {from: 0, to: 640}}
+        - {id: snow_11a, translate_y: {from: 0, to: 640}}
+        - {id: snow_11b, translate_y: {from: 0, to: 640}}
+        - {id: snow_13a, translate_y: {from: 0, to: 640}}
+        - {id: snow_13b, translate_y: {from: 0, to: 640}}
+        - {id: snow_15a, translate_y: {from: 0, to: 640}}
+        - {id: snow_15b, translate_y: {from: 0, to: 640}}
+        - {id: snow_17a, translate_y: {from: 0, to: 640}}
+        - {id: snow_17b, translate_y: {from: 0, to: 640}}
+        - {id: snow_19a, translate_y: {from: 0, to: 640}}
+        - {id: snow_19b, translate_y: {from: 0, to: 640}}
+        - {id: snow_21a, translate_y: {from: 0, to: 640}}
+        - {id: snow_21b, translate_y: {from: 0, to: 640}}
+        - {id: snow_23a, translate_y: {from: 0, to: 640}}
+        - {id: snow_23b, translate_y: {from: 0, to: 640}}
+        - {id: snow_25a, translate_y: {from: 0, to: 640}}
+        - {id: snow_25b, translate_y: {from: 0, to: 640}}
+    - id: snow_sway
+      duration: 3200ms
+      loop: true
+      timing: [round_trip, ease_in_out]
+      widgets:
+        - {id: snow_00a, translate_x: {from: 12, to: -12}}
+        - {id: snow_00b, translate_x: {from: 12, to: -12}}
+        - {id: snow_01a, translate_x: {from: -12, to: 12}}
+        - {id: snow_01b, translate_x: {from: -12, to: 12}}
+        - {id: snow_02a, translate_x: {from: 12, to: -12}}
+        - {id: snow_02b, translate_x: {from: 12, to: -12}}
+        - {id: snow_03a, translate_x: {from: -12, to: 12}}
+        - {id: snow_03b, translate_x: {from: -12, to: 12}}
+        - {id: snow_04a, translate_x: {from: 12, to: -12}}
+        - {id: snow_04b, translate_x: {from: 12, to: -12}}
+        - {id: snow_05a, translate_x: {from: -12, to: 12}}
+        - {id: snow_05b, translate_x: {from: -12, to: 12}}
+        - {id: snow_06a, translate_x: {from: 12, to: -12}}
+        - {id: snow_06b, translate_x: {from: 12, to: -12}}
+        - {id: snow_07a, translate_x: {from: -12, to: 12}}
+        - {id: snow_07b, translate_x: {from: -12, to: 12}}
+        - {id: snow_08a, translate_x: {from: 12, to: -12}}
+        - {id: snow_08b, translate_x: {from: 12, to: -12}}
+        - {id: snow_09a, translate_x: {from: -12, to: 12}}
+        - {id: snow_09b, translate_x: {from: -12, to: 12}}
+        - {id: snow_10a, translate_x: {from: 12, to: -12}}
+        - {id: snow_10b, translate_x: {from: 12, to: -12}}
+        - {id: snow_11a, translate_x: {from: -12, to: 12}}
+        - {id: snow_11b, translate_x: {from: -12, to: 12}}
+        - {id: snow_12a, translate_x: {from: 12, to: -12}}
+        - {id: snow_12b, translate_x: {from: 12, to: -12}}
+        - {id: snow_13a, translate_x: {from: -12, to: 12}}
+        - {id: snow_13b, translate_x: {from: -12, to: 12}}
+        - {id: snow_14a, translate_x: {from: 12, to: -12}}
+        - {id: snow_14b, translate_x: {from: 12, to: -12}}
+        - {id: snow_15a, translate_x: {from: -12, to: 12}}
+        - {id: snow_15b, translate_x: {from: -12, to: 12}}
+        - {id: snow_16a, translate_x: {from: 12, to: -12}}
+        - {id: snow_16b, translate_x: {from: 12, to: -12}}
+        - {id: snow_17a, translate_x: {from: -12, to: 12}}
+        - {id: snow_17b, translate_x: {from: -12, to: 12}}
+        - {id: snow_18a, translate_x: {from: 12, to: -12}}
+        - {id: snow_18b, translate_x: {from: 12, to: -12}}
+        - {id: snow_19a, translate_x: {from: -12, to: 12}}
+        - {id: snow_19b, translate_x: {from: -12, to: 12}}
+        - {id: snow_20a, translate_x: {from: 12, to: -12}}
+        - {id: snow_20b, translate_x: {from: 12, to: -12}}
+        - {id: snow_21a, translate_x: {from: -12, to: 12}}
+        - {id: snow_21b, translate_x: {from: -12, to: 12}}
+        - {id: snow_22a, translate_x: {from: 12, to: -12}}
+        - {id: snow_22b, translate_x: {from: 12, to: -12}}
+        - {id: snow_23a, translate_x: {from: -12, to: 12}}
+        - {id: snow_23b, translate_x: {from: -12, to: 12}}
+        - {id: snow_24a, translate_x: {from: 12, to: -12}}
+        - {id: snow_24b, translate_x: {from: 12, to: -12}}
+        - {id: snow_25a, translate_x: {from: -12, to: 12}}
+        - {id: snow_25b, translate_x: {from: -12, to: 12}}
